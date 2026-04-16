@@ -2,9 +2,11 @@
 
 set -eu
 
+mkdir -p Release
 (
     cd Release
-    cmake --build . --config Release
+    cmake .. -DCMAKE_BUILD_TYPE=Release
+    cmake --build .
 )
 
 export WX_BODYSLIDE_DATA_DIR="${WX_BODYSLIDE_DATA_DIR:?set it to the BodySlide data folder of the game}"
