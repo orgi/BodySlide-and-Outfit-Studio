@@ -13,5 +13,6 @@ export WX_BODYSLIDE_DATA_DIR="${WX_BODYSLIDE_DATA_DIR:?set it to the BodySlide d
 export WX_OUTFITSTUDIO_DATA_DIR="$WX_BODYSLIDE_DATA_DIR"
 
 cp -xa res "$WX_BODYSLIDE_DATA_DIR"/
+cp -xa Release/OutfitStudio "$WX_BODYSLIDE_DATA_DIR"/
 
 ./Release/BodySlide
