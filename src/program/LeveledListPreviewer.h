@@ -207,6 +207,7 @@ class LeveledListPreviewer : public wxFrame {
 	// skipped, matching how the in-game BodySlide build pipeline behaves.
 	std::unordered_map<std::string, std::vector<nifly::Vector3>> headGameVerts; // displayName ("_head_<shape>") → game verts
 	std::unordered_map<std::string, std::string> headShapeNifName_;				 // displayName → original NIF shape name
+	std::set<std::string> headFaceShapes_;										 // head shapes with the FaceTint shader (the head's skin)
 
 	// The displayed actor in motion: idle animation, FSMP and CBPC physics,
 	// each switched by its checkbox. Frames run while one is on, each one once

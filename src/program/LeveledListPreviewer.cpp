@@ -933,11 +933,30 @@ void LeveledListPreviewer::OnBodyTextures(wxCommandEvent& WXUNUSED(event)) {
 		}
 	}
 
+	// The textures of the head's skin, as the FaceGen NIF has them
+	std::vector<std::string> headTextures;
+	for (auto& name : headShapeNames) {
+		auto nifTextures = shapeTexFiles.find(name);
+		if (!headFaceShapes_.count(name) || nifTextures == shapeTexFiles.end())
+			continue;
+		for (std::string path : nifTextures->second) {
+			std::replace(path.begin(), path.end(), '\\', '/');
+			std::string lower = path;
+			std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			auto pos = lower.rfind("/textures/");
+			if (pos != std::string::npos)
+				path = path.substr(pos + 10);
+			std::replace(path.begin(), path.end(), '/', '\\');
+			if (!path.empty() && std::find(headTextures.begin(), headTextures.end(), path) == headTextures.end())
+				headTextures.push_back(path);
+		}
+	}
+
 	std::string dataPath = Config["GameDataPath"];
 	if (!dataPath.empty() && dataPath.back() != '/' && dataPath.back() != '\\')
 		dataPath += '/';
 	const lldata::NPCEntry npcCopy = *npc;
-	NpcSkinDialog dialog(this, data, npcCopy, info, current, modelSpace, dataPath, Config["AppDir"] + "/PluginBackups", [this, npcCopy](const NpcSkinDialog::Textures* preview) {
+	NpcSkinDialog dialog(this, data, npcCopy, info, current, modelSpace, headTextures, dataPath, Config["AppDir"] + "/PluginBackups", [this, npcCopy](const NpcSkinDialog::Textures* preview) {
 		if (preview)
 			skinPreview_ = *preview;
 		else
@@ -1597,6 +1616,7 @@ void LeveledListPreviewer::ClearHeadMeshes() {
 		headShapeNifName_.erase(name);
 	}
 	headShapeNames.clear();
+	headFaceShapes_.clear();
 	headHairShapes_.clear();
 	hairShapeCovered_.clear();
 }
@@ -1815,6 +1835,8 @@ void LeveledListPreviewer::LoadHeadMesh(const lldata::NPCEntry& npc) {
 
 		m->CreateBuffers();
 		AddNifShapeTextures(&nif, shapeName, nullptr, meshName);
+		if (NiShader* shader = nif.GetShader(nif.FindBlockByName<NiShape>(shapeName)); shader && shader->bslspShaderType == BSLSP_FACE)
+			headFaceShapes_.insert(meshName);
 		headShapeNames.push_back(meshName);
 		shapeNifSource[meshName] = relativePath;
 		headShapeNifName_[meshName] = shapeName;

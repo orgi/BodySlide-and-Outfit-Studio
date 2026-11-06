@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <map>
 
 #include <wx/statline.h>
 #include <wx/textdlg.h>
@@ -52,26 +53,41 @@ std::string TxstPath(std::string path) {
 	return path;
 }
 
-// The path below `folder` of a file, as a TXST stores it; empty if the file isn't in it.
-std::string PathBelow(const std::string& file, const std::string& folder) {
-	std::string f = file;
+// The path of a file or folder below `folder`, as a TXST stores it (empty for
+// `folder` itself); false if it isn't in `folder`.
+bool PathBelow(const std::string& path, const std::string& folder, std::string& below) {
+	std::string f = path;
 	std::string d = folder;
 	std::replace(f.begin(), f.end(), '\\', '/');
 	std::replace(d.begin(), d.end(), '\\', '/');
-	if (!d.empty() && d.back() != '/')
-		d += '/';
-	if (f.size() > d.size() && LowerCase(f.substr(0, d.size())) == LowerCase(d))
-		return TxstPath(f.substr(d.size()));
-	// The file dialog can return the folder's target when it is reached through a link.
+	while (f.size() > 1 && f.back() == '/')
+		f.pop_back();
+	while (d.size() > 1 && d.back() == '/')
+		d.pop_back();
+	if (LowerCase(f) == LowerCase(d)) {
+		below.clear();
+		return true;
+	}
+	if (f.size() > d.size() + 1 && f[d.size()] == '/' && LowerCase(f.substr(0, d.size())) == LowerCase(d)) {
+		below = TxstPath(f.substr(d.size() + 1));
+		return true;
+	}
+	// The file dialogs can return the folder's target when it is reached through a link.
 	std::error_code ec;
-	const auto canonicalFile = std::filesystem::weakly_canonical(std::filesystem::path(file), ec);
+	const auto canonicalPath = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
 	const auto canonicalFolder = std::filesystem::weakly_canonical(std::filesystem::path(folder), ec);
 	if (ec)
-		return {};
-	const auto relative = canonicalFile.lexically_relative(canonicalFolder);
+		return false;
+	const auto relative = canonicalPath.lexically_relative(canonicalFolder);
 	if (relative.empty() || relative.string().rfind("..", 0) == 0)
-		return {};
-	return TxstPath(relative.string());
+		return false;
+	below = relative == "." ? std::string() : TxstPath(relative.string());
+	return true;
+}
+
+// The file name of a TXST path.
+std::string FileNameOf(const std::string& path) {
+	return path.substr(path.find_last_of("\\/") + 1);
 }
 
 } // namespace
@@ -82,6 +98,7 @@ NpcSkinDialog::NpcSkinDialog(wxWindow* parent,
 							 const lldata::NpcSkinEditInfo& info,
 							 const Textures& current,
 							 const std::array<bool, 3>& modelSpaceNormals,
+							 const std::vector<std::string>& headTextures,
 							 const std::string& dataPath,
 							 const std::string& backupDir,
 							 std::function<void(const Textures*)> preview)
@@ -90,6 +107,8 @@ NpcSkinDialog::NpcSkinDialog(wxWindow* parent,
 	, npc_(npc.Key())
 	, info_(info)
 	, current_(current)
+	, hidden_(current)
+	, headTextures_(headTextures)
 	, modelSpaceNormals_(modelSpaceNormals)
 	, dataPath_(dataPath)
 	, backupDir_(backupDir)
@@ -103,6 +122,21 @@ NpcSkinDialog::NpcSkinDialog(wxWindow* parent,
 	if (!info.female)
 		about += _("\nA male NPC: the textures are stored as its skin's male textures.");
 	top->Add(new wxStaticText(this, wxID_ANY, about), 0, wxALL, 8);
+
+	// A folder whose textures replace the ones of the same names
+	wxBoxSizer* folderSizer = new wxBoxSizer(wxHORIZONTAL);
+	folderSizer->Add(new wxStaticText(this, wxID_ANY, _("Texture folder:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	folderText_ = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+	folderText_->SetToolTip(_("The folder the textures below were last taken from, below the textures folder"));
+	folderSizer->Add(folderText_, 1, wxALIGN_CENTER_VERTICAL);
+	wxButton* folderButton = new wxButton(this, wxID_ANY, _("Choose folder..."));
+	folderButton->SetToolTip(_("Take every texture of the body, hands and feet whose file name is in the chosen folder from there"));
+	folderButton->Bind(wxEVT_BUTTON, &NpcSkinDialog::OnChooseFolder, this);
+	folderSizer->Add(folderButton, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5);
+	top->Add(folderSizer, 0, wxEXPAND | wxLEFT | wxRIGHT, 8);
+	folderResult_ = new wxStaticText(this, wxID_ANY, wxEmptyString);
+	top->Add(folderResult_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+	top->AddSpacer(8);
 
 	for (int part = 0; part < 3; ++part) {
 		wxStaticBoxSizer* box = new wxStaticBoxSizer(wxVERTICAL, this, wxGetTranslation(kPartLabels[part]));
@@ -130,6 +164,16 @@ NpcSkinDialog::NpcSkinDialog(wxWindow* parent,
 		box->Add(grid, 0, wxEXPAND | wxALL, 4);
 		top->Add(box, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 	}
+
+	// The head's skin: its textures are part of the FaceGen NIF, which a plugin doesn't change
+	wxStaticBoxSizer* headBox = new wxStaticBoxSizer(wxVERTICAL, this, _("Head (FaceGen NIF, not changed)"));
+	wxString headLines;
+	for (auto& path : headTextures_)
+		headLines += (headLines.empty() ? "" : "\n") + wxString::FromUTF8(path);
+	headText_ = new wxStaticText(headBox->GetStaticBox(), wxID_ANY, headLines.empty() ? _("No FaceGen head is shown.") : headLines);
+	headText_->SetToolTip(_("The head's textures are in the NPC's FaceGen NIF; a plugin can't change them"));
+	headBox->Add(headText_, 0, wxEXPAND | wxALL, 4);
+	top->Add(headBox, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
 	// The plugin the override goes into
 	wxBoxSizer* targetSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -205,20 +249,132 @@ NpcSkinDialog::NpcSkinDialog(wxWindow* parent,
 }
 
 NpcSkinDialog::Textures NpcSkinDialog::FieldTextures(std::array<bool, 3>& changed) const {
-	Textures textures = current_;
+	Textures textures = hidden_;
 	for (int part = 0; part < 3; ++part) {
 		changed[part] = false;
-		if (!info_.hasPart[part])
+		if (!info_.hasPart[part]) {
+			Part(textures, part) = Part(current_, part);
 			continue;
-		for (int field = 0; field < 4; ++field) {
-			const int slot = kFieldSlots[field];
-			std::string value = TxstPath(fields_[part][field]->GetValue().ToStdString(wxConvUTF8));
+		}
+		for (int field = 0; field < 4; ++field)
+			Part(textures, part)[kFieldSlots[field]] = fields_[part][field]->GetValue().ToStdString(wxConvUTF8);
+		for (int slot = 0; slot < 8; ++slot) {
+			std::string& value = Part(textures, part)[slot];
+			value = TxstPath(value);
 			if (LowerCase(value) != LowerCase(TxstPath(Part(current_, part)[slot])))
 				changed[part] = true;
-			Part(textures, part)[slot] = value;
 		}
 	}
 	return textures;
+}
+
+void NpcSkinDialog::OnChooseFolder(wxCommandEvent& WXUNUSED(event)) {
+	std::string textures = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures");
+	if (textures.empty())
+		textures = dataPath_ + "textures";
+	// Start in the last chosen folder, else in the folder of the body's diffuse texture
+	std::string startDir = textures;
+	std::string startFolder = TxstPath(folderText_->GetValue().ToStdString(wxConvUTF8));
+	if (startFolder.empty()) {
+		const std::string diffuse = TxstPath(fields_[0][0]->GetValue().ToStdString(wxConvUTF8));
+		auto slash = diffuse.find_last_of('\\');
+		if (slash != std::string::npos)
+			startFolder = diffuse.substr(0, slash);
+	}
+	if (!startFolder.empty()) {
+		std::replace(startFolder.begin(), startFolder.end(), '\\', '/');
+		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures/" + startFolder);
+		if (!resolved.empty())
+			startDir = resolved;
+	}
+	wxDirDialog dialog(this, _("Choose a folder with textures"), wxString::FromUTF8(startDir), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+	if (dialog.ShowModal() != wxID_OK)
+		return;
+	const std::string chosen = dialog.GetPath().ToStdString(wxConvUTF8);
+	std::string folder;
+	if (!PathBelow(chosen, textures, folder)) {
+		wxLogError("Body textures: %s is not in the textures folder of the Data folder", dialog.GetPath());
+		wxMessageBox(_("The folder must be in the textures folder of the Data folder."), _("Body Textures"), wxICON_ERROR, this);
+		return;
+	}
+
+	// The folder's files by lower-case name
+	std::map<std::string, std::string> files;
+	std::error_code ec;
+	for (std::filesystem::directory_iterator it(std::filesystem::path(chosen), ec), end; !ec && it != end; it.increment(ec)) {
+		if (it->is_regular_file(ec))
+			files[LowerCase(it->path().filename().string())] = it->path().filename().string();
+	}
+	if (ec) {
+		wxLogError("Body textures: can't list %s: %s", dialog.GetPath(), ec.message());
+		wxMessageBox(wxString::Format(_("The folder can't be read:\n%s"), wxString::FromUTF8(ec.message())), _("Body Textures"), wxICON_ERROR, this);
+		return;
+	}
+	auto inFolder = [&](const std::string& path) -> std::string {
+		auto file = files.find(LowerCase(FileNameOf(TxstPath(path))));
+		if (file == files.end())
+			return {};
+		return folder.empty() ? file->second : folder + "\\" + file->second;
+	};
+
+	// Every texture of the body, hands and feet whose file name the folder has is taken from it
+	int found = 0;
+	int total = 0;
+	std::vector<std::string> missing;
+	auto take = [&](const std::string& path, std::string& out) {
+		if (TxstPath(path).empty())
+			return false;
+		++total;
+		std::string replacement = inFolder(path);
+		if (replacement.empty()) {
+			const std::string name = FileNameOf(TxstPath(path));
+			if (std::find(missing.begin(), missing.end(), name) == missing.end())
+				missing.push_back(name);
+			return false;
+		}
+		++found;
+		out = replacement;
+		return true;
+	};
+	for (int part = 0; part < 3; ++part) {
+		if (!info_.hasPart[part])
+			continue;
+		for (int field = 0; field < 4; ++field) {
+			std::string replacement;
+			if (take(fields_[part][field]->GetValue().ToStdString(wxConvUTF8), replacement))
+				fields_[part][field]->SetValue(wxString::FromUTF8(replacement));
+		}
+		for (int slot = 0; slot < 8; ++slot) {
+			if (std::find(std::begin(kFieldSlots), std::end(kFieldSlots), slot) == std::end(kFieldSlots))
+				take(Part(hidden_, part)[slot], Part(hidden_, part)[slot]);
+		}
+	}
+
+	folderText_->SetValue(wxString::FromUTF8(folder));
+	wxString result = wxString::Format(_("%d of %d textures were taken from the folder."), found, total);
+	if (!missing.empty()) {
+		wxString names;
+		for (auto& name : missing)
+			names += (names.empty() ? "" : ", ") + wxString::FromUTF8(name);
+		result += "\n" + wxString::Format(_("Not in the folder: %s"), names);
+	}
+	folderResult_->SetLabel(result);
+	wxLogMessage("Body textures: folder '%s': %d of %d textures taken; not in it: %zu files", folder, found, total, missing.size());
+
+	if (!headTextures_.empty()) {
+		wxString headLines;
+		for (auto& path : headTextures_) {
+			headLines += (headLines.empty() ? "" : "\n") + wxString::FromUTF8(path);
+			if (!inFolder(path).empty())
+				headLines += _("  (also in the folder)");
+		}
+		headText_->SetLabel(headLines);
+	}
+
+	const wxSize best = GetBestSize();
+	const wxSize size = GetSize();
+	SetSize(wxSize(std::max(size.x, best.x), std::max(size.y, best.y)));
+	Layout();
 }
 
 void NpcSkinDialog::OnBrowse(int part, int field) {
@@ -238,8 +394,8 @@ void NpcSkinDialog::OnBrowse(int part, int field) {
 	wxFileDialog dialog(this, _("Choose a texture"), wxString::FromUTF8(startDir), "", _("DirectDraw Surface (*.dds)|*.dds;*.DDS"), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 	if (dialog.ShowModal() != wxID_OK)
 		return;
-	std::string chosen = PathBelow(dialog.GetPath().ToStdString(wxConvUTF8), textures);
-	if (chosen.empty()) {
+	std::string chosen;
+	if (!PathBelow(dialog.GetPath().ToStdString(wxConvUTF8), textures, chosen) || chosen.empty()) {
 		wxLogError("Body textures: %s is not in the textures folder of the Data folder", dialog.GetPath());
 		wxMessageBox(_("The texture must be in the textures folder of the Data folder."), _("Body Textures"), wxICON_ERROR, this);
 		return;
