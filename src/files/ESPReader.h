@@ -136,6 +136,8 @@ struct NPCRecord {
 	uint32_t wnamFormId = 0;		  // WNAM: skin/worn armor FormID (0 = use race default)
 	uint32_t raceFormId = 0;		  // RNAM: race FormID
 	uint32_t defaultOutfitFormId = 0; // DOFT: default outfit (OTFT FormID; 0 = none)
+	uint32_t templateFormId = 0;	  // TPLT: template (NPC_ or LVLN FormID; 0 = none)
+	uint16_t templateFlags = 0;		  // ACBS template flags: which data comes from the template (0x01 = traits)
 	bool isFemale = false;			  // ACBS flags bit 0 — set when NPC is female
 	// QNAM — 3 floats (R,G,B) texture lighting / face tint color
 	bool hasQnam = false;

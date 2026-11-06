@@ -1,8 +1,9 @@
 /*
- * LeveledListPreviewer — 3D outfit browser for generated leveled list ESPs.
+ * LeveledListPreviewer — 3D outfit and NPC browser for the active load order.
  *
- * Loads an ESP, shows outfit list (filterable by level/name), and renders
- * selected outfit armor pieces in a GLSurface viewport.
+ * Loads the load order (optionally with a generated leveled list ESP on top),
+ * shows outfit list (filterable by level/name), and renders selected outfit
+ * armor pieces in a GLSurface viewport.
  */
 
 #pragma once
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <memory>
 #include <map>
+#include <optional>
 #include <set>
 #include <wx/combobox.h>
 #include <wx/fswatcher.h>
@@ -140,7 +142,7 @@ class LeveledListPreviewer : public wxFrame {
 	wxNotebook* viewNotebook = nullptr;
 	wxTreeCtrl* npcList = nullptr;
 	wxSearchCtrl* npcSearchCtrl = nullptr;
-	wxButton* loadAllNpcsBtn = nullptr;
+	wxButton* bodyTexturesBtn_ = nullptr;
 	wxCheckBox* npcHumanoidOnlyCheck = nullptr;
 	wxCheckBox* npcFemaleOnlyCheck = nullptr;
 	std::vector<size_t> filteredNpcIndices; // indices into data.GetNPCs()
@@ -178,6 +180,12 @@ class LeveledListPreviewer : public wxFrame {
 	// with ARMA-race filtering. Empty entries mean "no override — use NIF default".
 	lldata::LeveledListData::BodyPartTextures npcBodyPartTextures{};
 	bool hasNpcSkinTextures = false;
+	// Texture sets the body texture editor previews on the current NPC instead of its own.
+	std::optional<lldata::LeveledListData::BodyPartTextures> skinPreview_;
+	// Body shape → its shader has Model_Space_Normals.
+	std::unordered_map<std::string, bool> bodyShapeModelSpace_;
+	// The actor sex the outfit's pieces were loaded for (ShowsMaleActor()).
+	bool outfitShownMale_ = false;
 
 	// QNAM face tint (sRGB). Applied as a per-vertex color multiplier on skin shapes
 	// so the body/hands/feet/head get the NPC's complexion without touching shaders.
@@ -303,6 +311,7 @@ public:
 
 	// Menu / toolbar actions
 	void OnLoadESP(wxCommandEvent& event);
+	void OnLoadLoadOrder(wxCommandEvent& event);
 	void OnReloadESP(wxCommandEvent& event);
 	void OnFileChanged(wxFileSystemWatcherEvent& event);
 
@@ -315,7 +324,7 @@ public:
 	// NPC mode events
 	void OnNpcSearchChanged(wxCommandEvent& event);
 	void OnNpcSelected(wxTreeEvent& event);
-	void OnLoadAllNpcs(wxCommandEvent& event);
+	void OnBodyTextures(wxCommandEvent& event);
 	void OnViewTabChanged(wxBookCtrlEvent& event);
 
 	// Head NPC and preset events
@@ -364,7 +373,16 @@ public:
 	friend class LLPreviewCanvas;
 
 private:
+	// Loads the load order, with the ESP at `filepath` on top unless it is empty.
 	void LoadESPFile(const std::string& filepath);
+	// npcBodyPartTextures / hasNpcSkinTextures of the current NPC, with skinPreview_ if set.
+	void ResolveNpcSkinTextures();
+	// The shown actor is male: the selected NPC is male. Without an NPC the female body is shown.
+	bool ShowsMaleActor() const;
+	// The model and alternate textures of an outfit piece for the shown actor's sex.
+	const std::string& PieceNif(const lldata::OutfitPiece& piece) const;
+	const std::vector<lldata::TextureOverride>& PieceTextureOverrides(const lldata::OutfitPiece& piece) const;
+	void UpdateBodyTexturesButton();
 	void RefreshOutfitList();
 	void RefreshNpcList();
 	// Apply an NPC's head + body skin + (optionally) default outfit. Shared
@@ -517,7 +535,8 @@ private:
 		ID_ActorTimer,
 		ID_NpcList,
 		ID_NpcSearch,
-		ID_LoadAllNpcs,
+		ID_BodyTextures,
+		ID_LoadOrder,
 		ID_NpcHumanoidOnly,
 		ID_NpcFemaleOnly,
 		ID_ViewNotebook,

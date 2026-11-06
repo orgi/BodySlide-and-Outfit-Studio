@@ -215,7 +215,7 @@ std::string LeveledListData::ResolveCaseInsensitive(const std::string& baseDir, 
 // installs — there are no loose .STRINGS files on disk).
 // Returns an empty map on failure.
 // ---------------------------------------------------------------------------
-static std::unordered_map<uint32_t, std::string> LoadStringsFromBSA(const std::string& pluginFilename) {
+std::unordered_map<uint32_t, std::string> LoadStringsFromBSA(const std::string& pluginFilename) {
 	// pluginFilename like "Skyrim.esm" → base "Skyrim"
 	std::string base = pluginFilename;
 	auto dot = base.find_last_of('.');
@@ -242,476 +242,145 @@ static std::unordered_map<uint32_t, std::string> LoadStringsFromBSA(const std::s
 }
 
 // ---------------------------------------------------------------------------
-// LoadNPCs — load NPC_ records from vanilla ESMs
+// NPC list — built from the NPC_ records the plugin loads read
 // ---------------------------------------------------------------------------
 
-void LeveledListData::LoadNPCs() {
-	npcs.clear();
-	npcIndexByKey.clear();
-	npcOutfitCache.clear();
-	if (baseDataPath.empty())
-		return;
-
-	static const char* vanillaESMs[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm", nullptr};
-
-	// Pass 1: read NPC_ + RACE from each vanilla ESM, remember enough context to
-	// resolve cross-ESM race references in Pass 2.
-	struct PendingNPC {
-		NPCEntry entry;
-		uint32_t rawRaceFormId = 0;		 // RNAM FormID in the source ESM's own space
-		const char* sourceEsm = nullptr; // ESM that defined this NPC
-	};
-	struct EsmRaces {
-		std::vector<std::string> masters;						  // source ESM's master list
-		std::unordered_map<uint32_t, std::string> raceEdidByBase; // base FormID (no top byte) → editor id
-	};
-
-	std::vector<PendingNPC> pending;
-	std::unordered_map<std::string, EsmRaces> esmRacesByName; // ESM name → races defined there
-	// Track (nativePlugin, baseFormId) already added so later scans (which see the same
-	// NPC as an override record) don't produce duplicate entries. Maps to the index
-	// in `pending` so we can append override plugins to the existing entry.
-	std::map<std::pair<std::string, uint32_t>, size_t> seenNpcs;
-
-	// Build a remap from a scanned plugin's master indices to espMasters indices, so
-	// a DOFT FormID (in that plugin's own local space) can be translated into the
-	// main-ESP otftCache key. Falls back to 0 ("unmapped") when the main ESP doesn't
-	// include the referenced master. The returned closure copies the master list, so
-	// the source reader's lifetime is irrelevant.
-	auto buildLocalToEspMastersRemap = [this](std::vector<std::string> localMasters, std::string selfPlugin) {
-		return [this, localMasters = std::move(localMasters), selfPlugin = std::move(selfPlugin)](uint32_t raw) -> uint32_t {
-			if (raw == 0)
-				return 0;
-			uint8_t tb = (raw >> 24) & 0xFF;
-			uint32_t baseId = raw & 0x00FFFFFF;
-			const std::string* sourceName = nullptr;
-			if (tb < localMasters.size())
-				sourceName = &localMasters[tb];
-			else if (tb == localMasters.size())
-				sourceName = &selfPlugin;
-			else
-				return 0;
-			for (size_t mi = 0; mi < espMasters.size(); ++mi) {
-				if (ToLower(espMasters[mi]) == ToLower(*sourceName))
-					return (static_cast<uint32_t>(mi) << 24) | baseId;
-			}
-			return 0;
-		};
-	};
-
-	for (int i = 0; vanillaESMs[i]; ++i) {
-		std::string esmPath = baseDataPath + vanillaESMs[i];
-		if (!wxFileName::FileExists(wxString::FromUTF8(esmPath))) {
-			esmPath = ResolveCaseInsensitive(baseDataPath, vanillaESMs[i]);
-			if (esmPath.empty())
-				continue;
-		}
-
-		esp::ESPReader reader;
-		if (!reader.Load(esmPath, {"NPC_", "RACE", "HDPT"})) {
-			wxLogWarning("LeveledListData::LoadNPCs: failed to load %s", esmPath);
-			continue;
-		}
-
-		// For localized vanilla ESMs the FULL names live in Data/Strings/*.STRINGS.
-		// Those files are usually not loose on English installs — they're packed
-		// inside the vanilla BSAs. If the reader couldn't find a loose file, pull
-		// the strings out of the BSA archives that FSManager has already indexed.
-		if (reader.IsLocalized() && reader.GetStringTable().empty()) {
-			auto table = LoadStringsFromBSA(vanillaESMs[i]);
-			if (!table.empty()) {
-				wxLogMessage("LeveledListData::LoadNPCs: loaded %zu strings for %s from BSA", table.size(), vanillaESMs[i]);
-				reader.SetStringTable(std::move(table));
-			}
-			else {
-				wxLogWarning("LeveledListData::LoadNPCs: %s is localized but no .STRINGS file found (loose or BSA) — NPC names will be empty", vanillaESMs[i]);
-			}
-		}
-
-		EsmRaces er;
-		er.masters = reader.GetMasters();
-		for (auto& r : reader.GetRaces()) {
-			if (!r.editorId.empty())
-				er.raceEdidByBase[r.formId & 0x00FFFFFF] = r.editorId;
-		}
-		esmRacesByName[vanillaESMs[i]] = std::move(er);
-
-		// Cache HDPT records from this ESM
-		for (auto& hp : reader.GetHeadParts()) {
-			CachedHeadPart chp;
-			chp.editorId = hp.editorId;
-			chp.model = hp.model;
-			chp.type = hp.type;
-			// Remap native formId to main-ESP master index space if possible.
-			// Vanilla ESMs are guaranteed to be in espMasters if the generated ESP is valid.
-			// For LoadNPCs (vanilla scan), we can use a temporary remapping.
-			uint32_t baseId = hp.formId & 0x00FFFFFF;
-			uint32_t remappedFid = (static_cast<uint32_t>(i) << 24) | baseId;
-			headPartCache[remappedFid] = std::move(chp);
-		}
-
-		// Build a remap from reader's master indices to espMasters indices, so a
-		// DOFT FormID (in this scanned ESM's local space) can be translated into
-		// the main-ESP otftCache key.
-		auto& readerMasters = reader.GetMasters();
-		auto remapDoftLocal = buildLocalToEspMastersRemap(readerMasters, vanillaESMs[i]);
-
-		size_t countBefore = npcs.size() + pending.size();
-		for (auto& npc : reader.GetNPCs()) {
-			if (npc.editorId.empty())
-				continue;
-
-			// Determine the NATIVE plugin for this NPC — the one that owns the FaceGen
-			// NIF file. Top byte of the raw formId indexes the scanned ESM's master list
-			// (len(masters) == self). If top byte < len(masters) this is an OVERRIDE of
-			// an NPC defined in one of our masters, not a native record, and its FaceGen
-			// file lives under that master's folder.
-			uint8_t topByte = (npc.formId >> 24) & 0xFF;
-			std::string nativePlugin;
-			if (topByte < readerMasters.size())
-				nativePlugin = readerMasters[topByte];
-			else
-				nativePlugin = vanillaESMs[i]; // native to the scanned ESM
-
-			uint32_t baseFormId = npc.formId & 0x00FFFFFF;
-			auto seenIt = seenNpcs.find({nativePlugin, baseFormId});
-			if (seenIt != seenNpcs.end()) {
-				// Already added from an earlier scan. Just append this plugin as
-				// another override so LoadHeadMesh has all candidates.
-				auto& existing = pending[seenIt->second];
-				existing.entry.overrides.emplace_back(vanillaESMs[i], npc.formId);
-				continue;
-			}
-
-			PendingNPC pn;
-			pn.entry.editorId = npc.editorId;
-			pn.entry.formId = npc.formId;
-			pn.entry.plugin = nativePlugin;
-			pn.entry.wnamFormId = npc.wnamFormId;
-			pn.entry.isFemale = npc.isFemale;
-			pn.rawRaceFormId = npc.raceFormId;
-			pn.sourceEsm = vanillaESMs[i];
-			// Capture default outfit (DOFT) and remember which plugin defined it,
-			// so the previewer can lazily remap the raw FormID into otftCache.
-			if (npc.defaultOutfitFormId != 0) {
-				pn.entry.defaultOutfitFormIdRaw = npc.defaultOutfitFormId;
-				pn.entry.defaultOutfitSourcePlugin = vanillaESMs[i];
-				pn.entry.defaultOutfitFormId = remapDoftLocal(npc.defaultOutfitFormId);
-			}
-			// Seed the override list with this plugin's native record.
-			pn.entry.overrides.emplace_back(vanillaESMs[i], npc.formId);
-
-			// Map head parts from the source ESM's local FormID space to our indexed master space.
-			auto remapLocalFid = [&](uint32_t localFid) -> uint32_t {
-				uint8_t tb = (localFid >> 24) & 0xFF;
-				uint32_t bid = localFid & 0x00FFFFFF;
-				if (tb == readerMasters.size())
-					return (static_cast<uint32_t>(i) << 24) | bid;
-
-				std::string mName = ToLower(readerMasters[tb]);
-				for (int j = 0; vanillaESMs[j]; ++j) {
-					if (ToLower(vanillaESMs[j]) == mName)
-						return (static_cast<uint32_t>(j) << 24) | bid;
-				}
-				return 0;
-			};
-			for (uint32_t hpFid : npc.headParts) {
-				uint32_t remapped = remapLocalFid(hpFid);
-				if (remapped != 0)
-					pn.entry.headParts.push_back(remapped);
-			}
-
-			// Full in-game name (may be empty, or an unresolved lstring marker like "[1234]")
-			if (!npc.fullName.empty() && npc.fullName[0] != '[')
-				pn.entry.fullName = npc.fullName;
-
-			// Display: "In-game Name (<source>, EditorID)" — fall back to editor id only
-			// when the NPC has no readable FULL name. Autocomplete still matches on editor id
-			// via the fallback branch in OnHeadEntered.
-			const std::string& shownName = !pn.entry.fullName.empty() ? pn.entry.fullName : npc.editorId;
-			pn.entry.displayName = shownName + " (" + vanillaESMs[i] + ", " + npc.editorId + ")";
-
-			// QNAM face tint — quantize floats to 0-255 for shader use.
-			if (npc.hasQnam) {
-				auto clamp8 = [](float v) -> uint8_t {
-					if (v < 0.0f)
-						v = 0.0f;
-					if (v > 1.0f)
-						v = 1.0f;
-					return static_cast<uint8_t>(v * 255.0f + 0.5f);
-				};
-				pn.entry.tintR = clamp8(npc.qnamR);
-				pn.entry.tintG = clamp8(npc.qnamG);
-				pn.entry.tintB = clamp8(npc.qnamB);
-				pn.entry.hasTint = true;
-			}
-
-			seenNpcs[{nativePlugin, baseFormId}] = pending.size();
-			pending.push_back(std::move(pn));
-		}
-		wxLogMessage("LeveledListData::LoadNPCs: %zu NPCs from %s", (npcs.size() + pending.size()) - countBefore, vanillaESMs[i]);
-	}
-
-	// Scan every non-vanilla plugin in Data/ for NPC_ override records so each
-	// NPCEntry knows every plugin that touches it. Later, LoadHeadMesh walks the
-	// override chain (last plugin first) to find the FaceGen NIF generated by
-	// whichever plugin last modified the face.
-	{
-		std::set<std::string> vanillaLower;
-		for (int i = 0; vanillaESMs[i]; ++i)
-			vanillaLower.insert(ToLower(vanillaESMs[i]));
-
-		wxArrayString allPlugins;
-		wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esp", wxDIR_FILES);
-		wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esm", wxDIR_FILES);
-		wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esl", wxDIR_FILES);
-
-		size_t scannedPlugins = 0;
-		size_t appendedOverrides = 0;
-
-		for (size_t pi = 0; pi < allPlugins.size(); ++pi) {
-			std::string pluginPath = allPlugins[pi].ToStdString();
-			wxFileName pluginFn(allPlugins[pi]);
-			std::string pluginFile = pluginFn.GetFullName().ToStdString();
-			if (vanillaLower.count(ToLower(pluginFile)))
-				continue;
-
-			esp::ESPReader reader;
-			if (!reader.Load(pluginPath, {"NPC_"}))
-				continue;
-
-			++scannedPlugins;
-			auto& readerMasters = reader.GetMasters();
-			auto remapDoftOverride = buildLocalToEspMastersRemap(readerMasters, pluginFile);
-			for (auto& npc : reader.GetNPCs()) {
-				// Only care about records that override an NPC defined in one of the
-				// plugin's masters — those are the ones whose FaceGen this plugin may
-				// have regenerated. Top byte == len(masters) means the NPC is native
-				// to this plugin (i.e. a new NPC_ record), not relevant here.
-				// (We don't filter on empty editorId here: CK omits EDID on
-				// overrides, and the (nativePlugin, baseFormId) tuple below is
-				// sufficient to identify the NPC.)
-				uint8_t topByte = (npc.formId >> 24) & 0xFF;
-				if (topByte >= readerMasters.size())
-					continue;
-
-				const std::string& nativePlugin = readerMasters[topByte];
-				uint32_t baseFormId = npc.formId & 0x00FFFFFF;
-
-				auto it = seenNpcs.find({nativePlugin, baseFormId});
-				if (it == seenNpcs.end())
-					continue;
-
-				auto& existing = pending[it->second];
-				// Skip duplicates (this plugin is already in the chain).
-				bool dup = false;
-				for (auto& ov : existing.entry.overrides) {
-					if (ToLower(ov.first) == ToLower(pluginFile) && ov.second == npc.formId) {
-						dup = true;
-						break;
-					}
-				}
-				if (!dup) {
-					existing.entry.overrides.emplace_back(pluginFile, npc.formId);
-					++appendedOverrides;
-				}
-
-				// Engine "last writer wins" for DOFT: any override that defines
-				// DOFT replaces the value captured from the native (vanilla) pass.
-				// Scan order here is alphabetical, not strict load order, but for
-				// the previewer this is a reasonable approximation that lets mods
-				// like "Immersive Armors" actually swap a follower's default kit.
-				if (npc.defaultOutfitFormId != 0) {
-					existing.entry.defaultOutfitFormIdRaw = npc.defaultOutfitFormId;
-					existing.entry.defaultOutfitSourcePlugin = pluginFile;
-					existing.entry.defaultOutfitFormId = remapDoftOverride(npc.defaultOutfitFormId);
-				}
-
-				// ACBS — last writer wins, same as DOFT.
-				existing.entry.isFemale = npc.isFemale;
-			}
-		}
-		wxLogMessage("LeveledListData::LoadNPCs: scanned %zu non-vanilla plugins, appended %zu override records", scannedPlugins, appendedOverrides);
-	}
-
-	// Pass 2: resolve each NPC's RNAM → race editor id.
-	// The top byte of rawRaceFormId indexes the source ESM's own masters list; the base
-	// FormID lives either in one of those masters (self-defined races in that ESM), or
-	// in the NPC's own ESM if top == len(masters).
-	for (auto& pn : pending) {
-		if (pn.rawRaceFormId != 0 && pn.sourceEsm) {
-			auto esmIt = esmRacesByName.find(pn.sourceEsm);
-			if (esmIt != esmRacesByName.end()) {
-				auto& er = esmIt->second;
-				uint8_t topByte = (pn.rawRaceFormId >> 24) & 0xFF;
-				uint32_t baseId = pn.rawRaceFormId & 0x00FFFFFF;
-
-				const std::string* raceSourceEsm = nullptr;
-				if (topByte < er.masters.size())
-					raceSourceEsm = &er.masters[topByte];
-				else if (topByte == er.masters.size())
-					raceSourceEsm = nullptr; // self-defined in pn.sourceEsm
-
-				const EsmRaces* targetEr = nullptr;
-				if (raceSourceEsm) {
-					auto it2 = esmRacesByName.find(*raceSourceEsm);
-					if (it2 != esmRacesByName.end())
-						targetEr = &it2->second;
-				}
-				else {
-					targetEr = &er;
-				}
-
-				if (targetEr) {
-					auto rIt = targetEr->raceEdidByBase.find(baseId);
-					if (rIt != targetEr->raceEdidByBase.end())
-						pn.entry.raceEditorId = rIt->second;
-				}
-			}
-		}
-		npcs.push_back(std::move(pn.entry));
-	}
-
-	std::sort(npcs.begin(), npcs.end(), [](const NPCEntry& a, const NPCEntry& b) { return a.displayName < b.displayName; });
-	IndexNpcs();
-
-	wxLogMessage("LeveledListData::LoadNPCs: %zu NPCs total", npcs.size());
+size_t LeveledListData::PluginRank(const std::string& pluginName) {
+	GetEngineLoadOrder();
+	auto it = enginePluginByName.find(ToLower(pluginName));
+	return it != enginePluginByName.end() ? it->second : engineLoadOrder.size();
 }
 
-// ---------------------------------------------------------------------------
-// LoadAllPluginNativeNPCs — extend the NPC list with mod-native NPC_ records
-// ---------------------------------------------------------------------------
+bool LeveledListData::FindLoadedPlugin(const std::string& pluginName, uint16_t& globalIdx) const {
+	auto it = pluginIndexByName.find(ToLower(pluginName));
+	if (it == pluginIndexByName.end())
+		return false;
+	globalIdx = it->second;
+	return true;
+}
 
-void LeveledListData::LoadAllPluginNativeNPCs() {
-	if (baseDataPath.empty())
-		return;
+std::string LeveledListData::PluginPath(const std::string& pluginName) const {
+	if (baseDataPath.empty() || pluginName.empty())
+		return {};
+	return ResolveCaseInsensitive(baseDataPath, pluginName);
+}
 
-	// Local remap factory (mirrors the one in LoadNPCs).
-	auto buildLocalToEspMastersRemap = [this](std::vector<std::string> localMasters, std::string selfPlugin) {
-		return [this, localMasters = std::move(localMasters), selfPlugin = std::move(selfPlugin)](uint32_t raw) -> uint32_t {
-			if (raw == 0)
-				return 0;
-			uint8_t tb = (raw >> 24) & 0xFF;
-			uint32_t baseId = raw & 0x00FFFFFF;
-			const std::string* sourceName = nullptr;
-			if (tb < localMasters.size())
-				sourceName = &localMasters[tb];
-			else if (tb == localMasters.size())
-				sourceName = &selfPlugin;
-			else
-				return 0;
-			for (size_t mi = 0; mi < espMasters.size(); ++mi) {
-				if (ToLower(espMasters[mi]) == ToLower(*sourceName))
-					return (static_cast<uint32_t>(mi) << 24) | baseId;
-			}
-			return 0;
-		};
-	};
+template<typename Remap>
+void LeveledListData::CollectNpcRecords(const esp::ESPReader& reader, const std::string& filepath, Remap remap) {
+	const std::string pluginName = filepath.substr(filepath.find_last_of("/\\") + 1);
+	const size_t rank = PluginRank(pluginName);
+	for (auto& npc : reader.GetNPCs()) {
+		NpcRecordInfo info;
+		info.rank = rank;
+		info.plugin = pluginName;
+		info.path = filepath;
+		info.rawFormId = npc.formId;
+		info.editorId = npc.editorId;
+		// An unresolved localized name reads as "[...]".
+		if (!npc.fullName.empty() && npc.fullName[0] != '[')
+			info.fullName = npc.fullName;
+		info.isFemale = npc.isFemale;
+		info.hasQnam = npc.hasQnam;
+		info.qnam[0] = npc.qnamR;
+		info.qnam[1] = npc.qnamG;
+		info.qnam[2] = npc.qnamB;
+		info.wnam = npc.wnamFormId != 0 ? remap(npc.wnamFormId) : 0;
+		info.race = npc.raceFormId != 0 ? remap(npc.raceFormId) : 0;
+		info.doftRaw = npc.defaultOutfitFormId;
+		info.doft = npc.defaultOutfitFormId != 0 ? remap(npc.defaultOutfitFormId) : 0;
+		info.traitsFromTemplate = npc.templateFormId != 0 && (npc.templateFlags & 0x0001) != 0;
 
-	// Already-loaded NPCs are keyed by (nativePlugin, baseFormId). Build a set
-	// to skip them — re-scanning them in this pass would produce duplicates.
-	std::set<std::pair<std::string, uint32_t>> alreadyLoaded;
-	for (auto& n : npcs)
-		alreadyLoaded.insert({n.plugin, n.formId & 0x00FFFFFF});
+		auto& records = npcRecords[NpcKeyOf(npc.formId, reader.GetMasters(), filepath)];
+		auto same = std::find_if(records.begin(), records.end(), [&](const NpcRecordInfo& r) { return ToLower(r.plugin) == ToLower(pluginName); });
+		if (same != records.end())
+			*same = std::move(info);
+		else
+			records.push_back(std::move(info));
+	}
+}
 
-	static const char* vanillaESMs[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm", nullptr};
-	std::set<std::string> vanillaLower;
-	for (int i = 0; vanillaESMs[i]; ++i)
-		vanillaLower.insert(ToLower(vanillaESMs[i]));
+void LeveledListData::BuildNpcList() {
+	npcs.clear();
+	npcSkinOverrides.clear();
+	npcOutfitCache.clear();
 
-	wxArrayString allPlugins;
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esp", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esm", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &allPlugins, "*.esl", wxDIR_FILES);
+	auto clamp8 = [](float v) -> uint8_t { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
 
-	size_t scanned = 0;
-	size_t added = 0;
-
-	for (size_t pi = 0; pi < allPlugins.size(); ++pi) {
-		std::string pluginPath = allPlugins[pi].ToStdString();
-		wxFileName pluginFn(allPlugins[pi]);
-		std::string pluginFile = pluginFn.GetFullName().ToStdString();
-		if (vanillaLower.count(ToLower(pluginFile)))
+	size_t undefined = 0;
+	for (auto& [key, records] : npcRecords) {
+		std::stable_sort(records.begin(), records.end(), [](const NpcRecordInfo& a, const NpcRecordInfo& b) { return a.rank < b.rank; });
+		auto native = std::find_if(records.begin(), records.end(), [&](const NpcRecordInfo& r) { return ToLower(r.plugin) == key.first; });
+		if (native == records.end()) {
+			// Overrides of an NPC whose plugin isn't loaded.
+			++undefined;
 			continue;
-
-		esp::ESPReader reader;
-		if (!reader.Load(pluginPath, {"NPC_"}))
-			continue;
-		++scanned;
-
-		auto& readerMasters = reader.GetMasters();
-		auto remapDoft = buildLocalToEspMastersRemap(readerMasters, pluginFile);
-
-		for (auto& npc : reader.GetNPCs()) {
-			if (npc.editorId.empty())
-				continue;
-
-			// Only native records — overrides are handled by LoadNPCs's
-			// override-scan pass (they update an existing NPCEntry rather
-			// than introducing a new one).
-			uint8_t topByte = (npc.formId >> 24) & 0xFF;
-			if (topByte < readerMasters.size())
-				continue;
-
-			uint32_t baseFormId = npc.formId & 0x00FFFFFF;
-			if (alreadyLoaded.count({pluginFile, baseFormId}))
-				continue;
-
-			NPCEntry entry;
-			entry.editorId = npc.editorId;
-			entry.formId = npc.formId;
-			entry.plugin = pluginFile;
-			entry.wnamFormId = npc.wnamFormId;
-			entry.isFemale = npc.isFemale;
-			entry.overrides.emplace_back(pluginFile, npc.formId);
-
-			if (npc.defaultOutfitFormId != 0) {
-				entry.defaultOutfitFormIdRaw = npc.defaultOutfitFormId;
-				entry.defaultOutfitSourcePlugin = pluginFile;
-				entry.defaultOutfitFormId = remapDoft(npc.defaultOutfitFormId);
-			}
-
-			if (!npc.fullName.empty() && npc.fullName[0] != '[')
-				entry.fullName = npc.fullName;
-			const std::string& shownName = !entry.fullName.empty() ? entry.fullName : npc.editorId;
-			entry.displayName = shownName + " (" + pluginFile + ", " + npc.editorId + ")";
-
-			if (npc.hasQnam) {
-				auto clamp8 = [](float v) -> uint8_t {
-					if (v < 0.0f)
-						v = 0.0f;
-					if (v > 1.0f)
-						v = 1.0f;
-					return static_cast<uint8_t>(v * 255.0f + 0.5f);
-				};
-				entry.tintR = clamp8(npc.qnamR);
-				entry.tintG = clamp8(npc.qnamG);
-				entry.tintB = clamp8(npc.qnamB);
-				entry.hasTint = true;
-			}
-
-			alreadyLoaded.insert({pluginFile, baseFormId});
-			npcs.push_back(std::move(entry));
-			++added;
 		}
+		const NpcRecordInfo& winner = records.back();
+
+		NPCEntry entry;
+		entry.editorId = native->editorId;
+		entry.fullName = winner.fullName;
+		// Overrides written by the Creation Kit can lack the editor ID and the name.
+		for (auto it = records.rbegin(); it != records.rend(); ++it) {
+			if (entry.editorId.empty())
+				entry.editorId = it->editorId;
+			if (entry.fullName.empty())
+				entry.fullName = it->fullName;
+		}
+		if (entry.editorId.empty())
+			continue;
+		entry.formId = native->rawFormId;
+		entry.plugin = native->plugin;
+		entry.wnamFormId = winner.wnam;
+		entry.isFemale = winner.isFemale;
+		if (winner.hasQnam) {
+			entry.tintR = clamp8(winner.qnam[0]);
+			entry.tintG = clamp8(winner.qnam[1]);
+			entry.tintB = clamp8(winner.qnam[2]);
+			entry.hasTint = true;
+		}
+		for (auto& r : records)
+			entry.overrides.emplace_back(r.plugin, r.rawFormId);
+		if (winner.doftRaw != 0) {
+			entry.defaultOutfitFormIdRaw = winner.doftRaw;
+			entry.defaultOutfitSourcePlugin = winner.plugin;
+			entry.defaultOutfitFormId = FormIdPlugin(winner.doft) < kUnmappedSlotBase ? winner.doft : 0;
+		}
+		if (auto race = raceCache.find(winner.race); race != raceCache.end())
+			entry.raceEditorId = race->second.editorId;
+
+		// Display: "In-game Name (<plugin>, EditorID)"; the editor ID alone when the NPC has no name.
+		const std::string& shownName = !entry.fullName.empty() ? entry.fullName : entry.editorId;
+		entry.displayName = shownName + " (" + entry.plugin + ", " + entry.editorId + ")";
+
+		npcSkinOverrides[key] = {winner.wnam, winner.race, winner.path, winner.traitsFromTemplate};
+		npcs.push_back(std::move(entry));
 	}
 
 	std::sort(npcs.begin(), npcs.end(), [](const NPCEntry& a, const NPCEntry& b) { return a.displayName < b.displayName; });
 	IndexNpcs();
 
-	wxLogMessage("LeveledListData::LoadAllPluginNativeNPCs: scanned %zu plugins, added %zu mod-native NPCs (total %zu)", scanned, added, npcs.size());
+	wxLogMessage("LeveledListData: %zu NPCs from %zu NPC_ records", npcs.size(), npcRecords.size());
+	if (undefined > 0)
+		wxLogWarning("LeveledListData: %zu NPCs have overrides but their defining plugin isn't loaded; they are not listed", undefined);
 }
 
 // ---------------------------------------------------------------------------
 // LoadRecordsFromESP — load records from a single file into caches
 // ---------------------------------------------------------------------------
 
-void LeveledListData::LoadRecordsFromESP(
-	const std::string& filepath, const std::set<std::string>& types, uint16_t globalPluginIdx, const std::vector<std::string>& mainMasters, int masterLoadDepth, bool noClobber) {
+void LeveledListData::LoadRecordsFromESP(const std::string& filepath, const std::set<std::string>& types, uint16_t globalPluginIdx, int masterLoadDepth, bool noClobber) {
 	esp::ESPReader reader;
 	if (!reader.Load(filepath, types)) {
-		wxLogWarning("LeveledListData: Failed to load %s", filepath);
+		wxLogError("LeveledListData: Failed to load %s", filepath);
 		return;
+	}
+	// Localized plugins of the base game keep their strings in the archives.
+	if (reader.IsLocalized() && reader.GetStringTable().empty()) {
+		auto table = LoadStringsFromBSA(reader.GetFilename());
+		if (table.empty())
+			wxLogWarning("LeveledListData: %s is localized and has no .STRINGS file (loose or in an archive); its names are empty", reader.GetFilename());
+		reader.SetStringTable(std::move(table));
 	}
 	CacheEngineRecords(reader);
 
@@ -722,35 +391,15 @@ void LeveledListData::LoadRecordsFromESP(
 	auto& fileMasters = reader.GetMasters();
 
 	// Build a map: this file's master index (0..255, plugin-local) → resolved
-	// 16-bit globalPluginIdx used in cache keys. First try the main ESP's master
-	// list (matched case-insensitive by filename). Then fall back to any plugin
-	// already loaded as a dynamic master — this is what lets an override
-	// plugin's references to another mod plugin be remapped to its
-	// synthetic slot instead of falling through and colliding with an unrelated
-	// main-ESP master. Without this, an OTFT that mixes references to mapped
+	// 16-bit globalPluginIdx used in cache keys: the main ESP's masters, the
+	// main ESP and the dynamic masters, matched case-insensitive by filename.
+	// Without the dynamic masters, an OTFT that mixes references to mapped
 	// and unmapped masters loses the unmapped entries silently.
 	std::unordered_map<uint8_t, uint16_t> masterRemap;
 	for (size_t fi = 0; fi < fileMasters.size(); ++fi) {
-		std::string fileMasterLower = ToLower(fileMasters[fi]);
-		bool mapped = false;
-		for (size_t mi = 0; mi < mainMasters.size(); ++mi) {
-			if (ToLower(mainMasters[mi]) == fileMasterLower) {
-				masterRemap[static_cast<uint8_t>(fi)] = static_cast<uint16_t>(mi);
-				mapped = true;
-				break;
-			}
-		}
-		if (mapped)
-			continue;
-		for (size_t di = 0; di < dynamicMasters.size(); ++di) {
-			const std::string& dyn = dynamicMasters[di];
-			auto slash = dyn.find_last_of("/\\");
-			std::string dbase = ToLower(slash == std::string::npos ? dyn : dyn.substr(slash + 1));
-			if (dbase == fileMasterLower) {
-				masterRemap[static_cast<uint8_t>(fi)] = DynamicGlobalIdx(di);
-				break;
-			}
-		}
+		uint16_t globalIdx = 0;
+		if (FindLoadedPlugin(fileMasters[fi], globalIdx))
+			masterRemap[static_cast<uint8_t>(fi)] = globalIdx;
 	}
 
 	// NB: We intentionally do not lazy-load this file's master plugins here.
@@ -773,12 +422,11 @@ void LeveledListData::LoadRecordsFromESP(
 			return EncodeFormId(it->second, baseId);
 		}
 		// Unmapped: encode in the loaded file's own master-local space so the
-		// raw bytes survive round-tripping, but using a synthetic high half
-		// that cannot collide with any allocated globalPluginIdx. We pack the
-		// raw top byte into the high 8 bits of the 16-bit slot, leaving the
-		// low 8 bits 0xFF as a sentinel. This lets diagnostic logs identify
-		// such entries while keeping the FormId unique.
-		uint16_t synthSlot = static_cast<uint16_t>((static_cast<uint16_t>(topByte) << 8) | 0x00FFu);
+		// raw bytes survive round-tripping, but in a slot that cannot collide
+		// with any allocated globalPluginIdx: kUnmappedSlotBase | raw top byte.
+		// This lets diagnostic logs identify such entries while keeping the
+		// FormId unique.
+		uint16_t synthSlot = static_cast<uint16_t>(kUnmappedSlotBase | topByte);
 		return EncodeFormId(synthSlot, baseId);
 	};
 
@@ -809,6 +457,7 @@ void LeveledListData::LoadRecordsFromESP(
 		// Remap armature IDs
 		for (uint32_t aid : ar.armatureIds)
 			ca.armatureIds.push_back(remapFid(aid));
+		ca.sourcePlugin = globalPluginIdx;
 		// Keep main-ESP-cached ARMO records authoritative. Many override
 		// plugins re-state an ARMO only to tweak keywords/enchantments and
 		// omit MOD2/MOD4 — letting them clobber would strip the model path
@@ -851,6 +500,7 @@ void LeveledListData::LoadRecordsFromESP(
 			cat.index3D = at.index3D;
 			cam.altTexMale.push_back(std::move(cat));
 		}
+		cam.sourcePlugin = globalPluginIdx;
 		if (mainEspLoaded && mainEspArmaIds.count(remappedId))
 			continue;
 		if (noClobber && armaCache.count(remappedId))
@@ -865,6 +515,7 @@ void LeveledListData::LoadRecordsFromESP(
 		ct.editorId = ts.editorId;
 		for (int i = 0; i < 8; ++i)
 			ct.textures[i] = ts.textures[i];
+		ct.sourcePlugin = globalPluginIdx;
 		if (mainEspLoaded && mainEspTxstIds.count(remappedId))
 			continue;
 		if (noClobber && txstCache.count(remappedId))
@@ -900,6 +551,8 @@ void LeveledListData::LoadRecordsFromESP(
 		if (!r.editorId.empty())
 			raceByEditorId[r.editorId] = remappedId;
 	}
+
+	CollectNpcRecords(reader, filepath, remapFid);
 
 	// Cache HDPTs
 	for (auto& hp : reader.GetHeadParts()) {
@@ -1388,18 +1041,26 @@ static void AddPiecesFromArmo(lldata::FormId formId,
 			// covered by this ARMA.
 			piece.armaBodySlots = DecodeBodySlots(arma->bodySlotFlags);
 
-			auto& altTexList = arma->altTexFemale.empty() ? arma->altTexMale : arma->altTexFemale;
-			for (auto& at : altTexList) {
-				auto txstIt = txstCache.find(at.txstFormId);
-				if (txstIt == txstCache.end())
-					continue;
-				TextureOverride ovr;
-				ovr.shapeName = at.shapeName;
-				for (int i = 0; i < 8; ++i)
-					ovr.textures[i] = txstIt->second.textures[i];
-				piece.textureOverrides.push_back(std::move(ovr));
-			}
+			auto addOverrides = [&](const std::vector<CachedAlternateTexture>& altTexList, std::vector<TextureOverride>& out) {
+				for (auto& at : altTexList) {
+					auto txstIt = txstCache.find(at.txstFormId);
+					if (txstIt == txstCache.end())
+						continue;
+					TextureOverride ovr;
+					ovr.shapeName = at.shapeName;
+					for (int i = 0; i < 8; ++i)
+						ovr.textures[i] = txstIt->second.textures[i];
+					out.push_back(std::move(ovr));
+				}
+			};
+			addOverrides(arma->altTexFemale.empty() ? arma->altTexMale : arma->altTexFemale, piece.textureOverrides);
+
+			// The same ARMA's model for male actors, with its alternate textures.
+			piece.nifPathMale = arma->modelMale.empty() ? piece.nifPath : NormalizeMeshPath(arma->modelMale);
+			addOverrides(arma->modelMale.empty() || arma->altTexMale.empty() ? arma->altTexFemale : arma->altTexMale, piece.textureOverridesMale);
 		}
+		else
+			piece.nifPathMale = piece.nifPath;
 		outPieces.push_back(std::move(piece));
 	}
 }
@@ -1408,8 +1069,16 @@ static void AddPiecesFromArmo(lldata::FormId formId,
 // LoadESP
 // ---------------------------------------------------------------------------
 
-bool LeveledListData::LoadESP(const std::string& filepath) {
+namespace {
+// The record types the plugin loads read.
+const std::set<std::string> kLoadedRecordTypes = {"ARMO", "ARMA", "TXST", "LVLI", "OTFT", "HDPT", "KYWD", "FACT", "CLAS", "CSTY", "VTYP", "RACE", "NPC_", "WTHR", "CLMT", "WRLD", "IMGS"};
+} // namespace
+
+void LeveledListData::ResetCaches() {
 	outfits.clear();
+	npcs.clear();
+	npcIndexByKey.clear();
+	npcRecords.clear();
 	armoCache.clear();
 	armaCache.clear();
 	txstCache.clear();
@@ -1421,7 +1090,6 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	headPartCache.clear();
 	npcSkinOverrides.clear();
 	npcOutfitCache.clear();
-	npcSkinsScanned = false;
 	// dynamicMasters MUST be cleared too: it tracks which plugins were
 	// loaded into raceCache/armoCache via EnsureDynamicMaster. If left
 	// populated across reloads, EnsureDynamicMaster() short-circuits and
@@ -1430,6 +1098,9 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	// unresolvable (e.g. body/hands/feet NIFs disappear after ESP reload).
 	dynamicMasters.clear();
 	espMasters.clear();
+	pluginIndexByName.clear();
+	createdPlugins.clear();
+	espFilename.clear();
 	mainEspArmoIds.clear();
 	mainEspArmaIds.clear();
 	mainEspTxstIds.clear();
@@ -1439,13 +1110,92 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	mainEspHdptIds.clear();
 	mainEspLoaded = false;
 	loadInfo.clear();
+}
+
+void LeveledListData::BuildOutfitList(size_t pluginCount, size_t pluginsLoaded) {
+	// Build outfit entries from OTFT records
+	int totalPieces = 0;
+	int unresolvedCount = 0;
+	int groupCounter = 0;
+
+	for (auto& [otftId, otft] : otftCache) {
+		int builtPieces = 0;
+		int builtUnresolved = 0;
+		OutfitEntry entry = BuildOutfitFromOtft(otftId, groupCounter, &builtPieces, &builtUnresolved);
+		totalPieces += builtPieces;
+		unresolvedCount += builtUnresolved;
+		outfits.push_back(std::move(entry));
+	}
+
+	// Sort by name
+	std::sort(outfits.begin(), outfits.end(), [](const OutfitEntry& a, const OutfitEntry& b) { return a.name < b.name; });
+
+	// Build load info string
+	char buf[256];
+	snprintf(buf,
+			 sizeof(buf),
+			 "%zu outfits, %d pieces (%d unresolved), %zu ARMOs, %zu ARMAs, "
+			 "%zu LVLIs, %zu %s (%zu loaded)",
+			 outfits.size(),
+			 totalPieces,
+			 unresolvedCount,
+			 armoCache.size(),
+			 armaCache.size(),
+			 lvliCache.size(),
+			 pluginCount,
+			 mainEspLoaded ? "masters" : "plugins",
+			 pluginsLoaded);
+	loadInfo = buf;
+	wxLogMessage("LeveledListData: %s", loadInfo);
+}
+
+bool LeveledListData::LoadLoadOrder() {
+	ResetCaches();
+	if (baseDataPath.empty()) {
+		wxLogError("LeveledListData: Load order: no game data folder");
+		return false;
+	}
+	espDirectory = baseDataPath;
+
+	// The load order takes the slots of the main ESP's masters, in load
+	// order; the main ESP's slot stays empty.
+	for (auto& plugin : GetEngineLoadOrder()) {
+		pluginIndexByName[ToLower(plugin.name)] = static_cast<uint16_t>(espMasters.size());
+		espMasters.push_back(plugin.name);
+	}
+	if (espMasters.empty()) {
+		wxLogError("LeveledListData: Load order: no active plugins");
+		return false;
+	}
+
+	size_t loaded = 0;
+	for (size_t i = 0; i < espMasters.size(); ++i) {
+		const std::string path = PluginPath(espMasters[i]);
+		if (path.empty()) {
+			wxLogError("LeveledListData: Load order: %s is not in the Data folder", espMasters[i]);
+			continue;
+		}
+		LoadRecordsFromESP(path, kLoadedRecordTypes, static_cast<uint16_t>(i));
+		++loaded;
+	}
+	wxLogMessage("LeveledListData: Load order: loaded %zu/%zu plugins: %zu ARMOs, %zu ARMAs in cache", loaded, espMasters.size(), armoCache.size(), armaCache.size());
+
+	BuildOutfitList(espMasters.size(), loaded);
+	BuildNpcList();
+	return true;
+}
+
+bool LeveledListData::LoadESP(const std::string& filepath) {
+	ResetCaches();
 
 	espDirectory = DirectoryOf(filepath);
 
 	// Load the main ESP first
 	esp::ESPReader mainReader;
-	if (!mainReader.Load(filepath, {"ARMO", "ARMA", "TXST", "LVLI", "OTFT", "HDPT", "KYWD", "FACT", "CLAS", "CSTY", "VTYP", "RACE", "NPC_", "WTHR", "CLMT", "WRLD", "IMGS"}))
+	if (!mainReader.Load(filepath, kLoadedRecordTypes)) {
+		wxLogError("LeveledListData: Failed to load %s", filepath);
 		return false;
+	}
 
 	espFilename = mainReader.GetFilename();
 	CacheEngineRecords(mainReader);
@@ -1464,6 +1214,9 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	// for FormID remapping. Only the iteration order changes.
 	auto masters = mainReader.GetMasters();
 	espMasters = masters; // Store for FormID remapping in skin texture resolution
+	for (size_t mi = 0; mi < espMasters.size(); ++mi)
+		pluginIndexByName.emplace(ToLower(espMasters[mi]), static_cast<uint16_t>(mi));
+	pluginIndexByName.emplace(ToLower(espFilename), static_cast<uint16_t>(espMasters.size()));
 
 	// Resolve each master's full path on disk (same probing as the load below).
 	auto resolveMasterPath = [&](const std::string& masterName) -> std::string {
@@ -1575,8 +1328,7 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 			continue;
 		}
 
-		uint8_t masterIdx = static_cast<uint8_t>(mi);
-		LoadRecordsFromESP(masterPath, {"ARMO", "ARMA", "TXST", "NPC_", "RACE", "HDPT", "OTFT", "LVLI", "KYWD", "FACT", "CLAS", "CSTY", "VTYP", "WTHR", "CLMT", "WRLD", "IMGS"}, masterIdx, masters);
+		LoadRecordsFromESP(masterPath, kLoadedRecordTypes, static_cast<uint16_t>(mi));
 		++mastersLoaded;
 	}
 
@@ -1601,6 +1353,7 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 		ca.modelMale = ar.modelMale;
 		ca.templateId = ar.templateId.value_or(0);
 		ca.armatureIds.assign(ar.armatureIds.begin(), ar.armatureIds.end()); // main-ESP-local FormIDs already have main-ESP top byte
+		ca.sourcePlugin = static_cast<uint16_t>(espMasters.size());
 		armoCache[ar.formId] = std::move(ca);								 // overwrite any master version
 		mainEspArmoIds.insert(ar.formId);
 	}
@@ -1629,6 +1382,7 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 			cat.index3D = at.index3D;
 			cam.altTexMale.push_back(std::move(cat));
 		}
+		cam.sourcePlugin = static_cast<uint16_t>(espMasters.size());
 		armaCache[aa.formId] = std::move(cam);
 		mainEspArmaIds.insert(aa.formId);
 	}
@@ -1638,6 +1392,7 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 		ct.editorId = ts.editorId;
 		for (int i = 0; i < 8; ++i)
 			ct.textures[i] = ts.textures[i];
+		ct.sourcePlugin = static_cast<uint16_t>(espMasters.size());
 		txstCache[ts.formId] = std::move(ct);
 		mainEspTxstIds.insert(ts.formId);
 	}
@@ -1670,6 +1425,9 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 		mainEspHdptIds.insert(hp.formId);
 	}
 
+	// Main-ESP FormIDs need no remap.
+	CollectNpcRecords(mainReader, filepath, [](uint32_t fid) { return static_cast<FormId>(fid); });
+
 	mainEspLoaded = true;
 
 	// Eagerly apply non-master plugin overrides BEFORE building the outfit
@@ -1682,39 +1440,8 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	// initial outfit list rather than producing a stale set.
 	LoadAllActivePlugins();
 
-	// Build outfit entries from OTFT records
-	int totalPieces = 0;
-	int unresolvedCount = 0;
-	int groupCounter = 0;
-
-	for (auto& [otftId, otft] : otftCache) {
-		int builtPieces = 0;
-		int builtUnresolved = 0;
-		OutfitEntry entry = BuildOutfitFromOtft(otftId, groupCounter, &builtPieces, &builtUnresolved);
-		totalPieces += builtPieces;
-		unresolvedCount += builtUnresolved;
-		outfits.push_back(std::move(entry));
-	}
-
-	// Sort by name
-	std::sort(outfits.begin(), outfits.end(), [](const OutfitEntry& a, const OutfitEntry& b) { return a.name < b.name; });
-
-	// Build load info string
-	char buf[256];
-	snprintf(buf,
-			 sizeof(buf),
-			 "%zu outfits, %d pieces (%d unresolved), %zu ARMOs, %zu ARMAs, "
-			 "%zu LVLIs, %zu masters (%d loaded)",
-			 outfits.size(),
-			 totalPieces,
-			 unresolvedCount,
-			 armoCache.size(),
-			 armaCache.size(),
-			 lvliCache.size(),
-			 masters.size(),
-			 mastersLoaded);
-	loadInfo = buf;
-	wxLogMessage("LeveledListData: %s", loadInfo);
+	BuildOutfitList(masters.size(), static_cast<size_t>(mastersLoaded));
+	BuildNpcList();
 
 	return true;
 }
@@ -1936,10 +1663,10 @@ void LeveledListData::ResolveLVLIGrouped(FormId formId,
 				std::snprintf(dbuf, sizeof(dbuf), "0x%016llX", static_cast<unsigned long long>(ref));
 				std::string d = std::string("Variant refFormID ") + dbuf + " is not in armoCache or lvliCache.";
 				if (pluginName.empty()) {
-					if ((globalIdx & 0xFFu) == 0xFFu) {
+					if (globalIdx >= kUnmappedSlotBase) {
 						d += " globalPluginIdx looks like a synth-slot fallback — the source LVLI references a master ('";
 						char tb[8];
-						std::snprintf(tb, sizeof(tb), "0x%02X", static_cast<unsigned>((globalIdx >> 8) & 0xFFu));
+						std::snprintf(tb, sizeof(tb), "0x%02X", static_cast<unsigned>(globalIdx & 0xFFu));
 						d += tb;
 						d += "' in its own master list) that LeveledListData couldn't match to any active plugin in Plugins.txt.";
 					}
@@ -2019,6 +1746,10 @@ std::string LeveledListData::ResolveNifPath(const std::string& relativePath) con
 	return {};
 }
 
+bool LeveledListData::GameFileExists(const std::string& relativePath) const {
+	return !ResolveNifPath(relativePath).empty();
+}
+
 bool LeveledListData::ReadGameFile(const std::string& relativePath, std::vector<char>& outData) const {
 	outData.clear();
 	if (relativePath.empty())
@@ -2075,87 +1806,11 @@ LeveledListData::RaceAnimationFiles LeveledListData::GetRaceAnimationFiles(FormI
 // Skin texture resolution for NPC body display
 // ---------------------------------------------------------------------------
 
-std::array<std::string, 8> LeveledListData::ResolveSkinTextures(FormId wnamFormId, FormId npcRaceFormId) const {
-	std::array<std::string, 8> textures{};
-	if (wnamFormId == 0)
-		return textures;
-
-	auto armoIt = armoCache.find(wnamFormId);
-	if (armoIt == armoCache.end()) {
-		wxLogMessage("ResolveSkinTextures: WNAM ARMO %08X not in cache", wnamFormId);
-		return textures;
-	}
-
-	auto& armo = armoIt->second;
-
-	// Try race-matching ARMAs first, then any. Game semantics: SkinNaked holds one ARMA
-	// per race; the engine picks the one whose RNAM matches the NPC's race.
-	auto tryArmas = [&](bool requireRaceMatch) -> bool {
-		for (lldata::FormId armaId : armo.armatureIds) {
-			auto armaIt = armaCache.find(armaId);
-			if (armaIt == armaCache.end())
-				continue;
-
-			auto& arma = armaIt->second;
-			if (!(arma.bodySlotFlags & (1u << 2))) // bit 2 = slot 32 = Body
-				continue;
-			if (requireRaceMatch && npcRaceFormId != 0) {
-				bool match = arma.raceFormId == npcRaceFormId;
-				if (!match) {
-					for (lldata::FormId r : arma.additionalRaceFormIds) {
-						if (r == npcRaceFormId) {
-							match = true;
-							break;
-						}
-					}
-				}
-				if (!match)
-					continue;
-			}
-
-			// Use female alternate textures (fallback to male)
-			auto& altTexList = arma.altTexFemale.empty() ? arma.altTexMale : arma.altTexFemale;
-			if (altTexList.empty()) {
-				wxLogMessage("ResolveSkinTextures: ARMA %08X has body slot but no alt textures", armaId);
-				continue;
-			}
-
-			for (auto& at : altTexList) {
-				auto txstIt = txstCache.find(at.txstFormId);
-				if (txstIt == txstCache.end())
-					continue;
-
-				for (int i = 0; i < 8; ++i) {
-					if (!txstIt->second.textures[i].empty())
-						textures[i] = txstIt->second.textures[i];
-				}
-				wxLogMessage("ResolveSkinTextures: Found body textures from ARMA %08X (%s, race %08X), TXST %08X (%s): diffuse='%s'",
-							 armaId,
-							 arma.editorId,
-							 arma.raceFormId,
-							 at.txstFormId,
-							 txstIt->second.editorId,
-							 textures[0]);
-				return true;
-			}
-		}
-		return false;
-	};
-
-	if (npcRaceFormId != 0 && tryArmas(true))
-		return textures;
-	if (tryArmas(false))
-		return textures;
-
-	wxLogMessage("ResolveSkinTextures: No body ARMA with textures found for WNAM %08X (race hint %08X)", wnamFormId, npcRaceFormId);
-	return textures;
-}
-
 // ---------------------------------------------------------------------------
 // ResolveBodyNifPaths — get body/hands/feet NIF paths from NPC skin ARMO
 // ---------------------------------------------------------------------------
 
-LeveledListData::BodyNifPaths LeveledListData::ResolveBodyNifPaths(FormId wnamFormId, bool highWeight, FormId npcRaceFormId) const {
+LeveledListData::BodyNifPaths LeveledListData::ResolveBodyNifPaths(FormId wnamFormId, bool highWeight, bool female, FormId npcRaceFormId) const {
 	BodyNifPaths result;
 	if (wnamFormId == 0)
 		return result;
@@ -2191,7 +1846,8 @@ LeveledListData::BodyNifPaths LeveledListData::ResolveBodyNifPaths(FormId wnamFo
 					continue;
 			}
 
-			const std::string& model = arma.modelFemale.empty() ? arma.modelMale : arma.modelFemale;
+			const std::string& own = female ? arma.modelFemale : arma.modelMale;
+			const std::string& model = !own.empty() ? own : (female ? arma.modelMale : arma.modelFemale);
 			if (model.empty())
 				continue;
 
@@ -2254,9 +1910,6 @@ LeveledListData::EffectiveRace LeveledListData::GetEffectiveNpcRace(const NpcKey
 	if (npc.first.empty())
 		return er;
 
-	if (!npcSkinsScanned)
-		ScanAllPluginsForNpcSkins();
-
 	// Step 1: prefer the latest plugin's RNAM override (all active plugins
 	// were loaded eagerly during LoadESP so remappedRace is resolvable at
 	// scan time).
@@ -2285,7 +1938,7 @@ LeveledListData::EffectiveRace LeveledListData::GetEffectiveNpcRace(const NpcKey
 					 static_cast<unsigned long long>(fid));
 	}
 
-	// Step 2: vanilla race recorded during LoadNPCs.
+	// Step 2: the race recorded by BuildNpcList.
 	if (const NPCEntry* entry = FindNpc(npc))
 		er.editorId = entry->raceEditorId;
 	if (!er.editorId.empty()) {
@@ -2395,6 +2048,8 @@ LeveledListData::BodyNifPaths LeveledListData::ResolveNpcBodyNifPaths(const NpcK
 	EffectiveRace effRace = GetEffectiveNpcRace(npc);
 	const std::string& raceEdid = effRace.editorId;
 	FormId npcRaceFid = effRace.formId;
+	const NPCEntry* entry = FindNpc(npc);
+	const bool female = !entry || entry->isFemale;
 
 	// Primary: NPC's own WNAM. npcSkinOverrides is the load-order-aware winner
 	// across every plugin; when an entry exists it is authoritative even when
@@ -2413,13 +2068,13 @@ LeveledListData::BodyNifPaths LeveledListData::ResolveNpcBodyNifPaths(const NpcK
 			npcWnam = scIt->second;
 	}
 	if (npcWnam != 0)
-		result = ResolveBodyNifPaths(npcWnam, highWeight, npcRaceFid);
+		result = ResolveBodyNifPaths(npcWnam, highWeight, female, npcRaceFid);
 
 	FormId raceWnam = 0;
 	if (result.body.empty() || result.hands.empty() || result.feet.empty()) {
 		raceWnam = effRace.skinArmoFormId;
 		if (raceWnam != 0) {
-			BodyNifPaths rp = ResolveBodyNifPaths(raceWnam, highWeight, npcRaceFid);
+			BodyNifPaths rp = ResolveBodyNifPaths(raceWnam, highWeight, female, npcRaceFid);
 			if (result.body.empty())
 				result.body = rp.body;
 			if (result.hands.empty())
@@ -2447,18 +2102,19 @@ LeveledListData::BodyNifPaths LeveledListData::ResolveNpcBodyNifPaths(const NpcK
 // ---------------------------------------------------------------------------
 
 namespace {
-// Fill `dst` from the ARMA's female skin TXST (NAM1). That is the TXST the
-// game engine forces onto skin-tinted shapes for female bodies. MO3S/MO2S
-// alt-textures are per-NiTriShape overrides for *non-skin* shapes in the
-// worn mesh and must NOT be consulted here. NAM0 (male) is never used as a
-// fallback — BodySlide renders female bodies, so a male TXST on a female
-// mesh would be wrong.
+// Fill `dst` from the ARMA's skin TXST of the actor's sex (NAM1 female, NAM0
+// male). That is the TXST the game engine forces onto skin-tinted shapes.
+// MO3S/MO2S alt-textures are per-NiTriShape overrides for *non-skin* shapes in
+// the worn mesh and must NOT be consulted here. The other sex's TXST is never
+// used as a fallback: it belongs to the other sex's model.
 bool FillFromArmaTextures(const CachedARMA& arma,
 						  const std::unordered_map<lldata::FormId, CachedTXST>& txstCache,
+						  bool female,
 						  std::array<std::string, 8>& dst) {
-	if (arma.skinTextureFemale == 0)
+	const lldata::FormId skinTexture = female ? arma.skinTextureFemale : arma.skinTextureMale;
+	if (skinTexture == 0)
 		return false;
-	auto it = txstCache.find(arma.skinTextureFemale);
+	auto it = txstCache.find(skinTexture);
 	if (it == txstCache.end())
 		return false;
 	for (int i = 0; i < 8; ++i)
@@ -2470,6 +2126,7 @@ bool FillFromArmaTextures(const CachedARMA& arma,
 // Walk an ARMO's ARMA list filling per-slot texture arrays. Prefers race-matching ARMAs.
 void FillPartTexturesFromArmo(lldata::FormId armoFid,
 							  lldata::FormId npcRaceFid,
+							  bool female,
 							  const std::unordered_map<lldata::FormId, CachedArmo>& armoCache,
 							  const std::unordered_map<lldata::FormId, CachedARMA>& armaCache,
 							  const std::unordered_map<lldata::FormId, CachedTXST>& txstCache,
@@ -2521,15 +2178,15 @@ void FillPartTexturesFromArmo(lldata::FormId armoFid,
 						 arma.skinTextureMale);
 
 			if ((arma.bodySlotFlags & (1u << 2)) && out.body[0].empty()) {
-				if (FillFromArmaTextures(arma, txstCache, out.body))
+				if (FillFromArmaTextures(arma, txstCache, female, out.body))
 					wxLogMessage("    body texture set: %s", out.body[0]);
 			}
 			if ((arma.bodySlotFlags & (1u << 3)) && out.hands[0].empty()) {
-				if (FillFromArmaTextures(arma, txstCache, out.hands))
+				if (FillFromArmaTextures(arma, txstCache, female, out.hands))
 					wxLogMessage("    hands texture set: %s", out.hands[0]);
 			}
 			if ((arma.bodySlotFlags & (1u << 7)) && out.feet[0].empty()) {
-				if (FillFromArmaTextures(arma, txstCache, out.feet))
+				if (FillFromArmaTextures(arma, txstCache, female, out.feet))
 					wxLogMessage("    feet texture set: %s", out.feet[0]);
 			}
 		}
@@ -2551,6 +2208,8 @@ LeveledListData::BodyPartTextures LeveledListData::ResolveNpcBodyPartTextures(co
 	EffectiveRace effRace = GetEffectiveNpcRace(npc);
 	const std::string& raceEdid = effRace.editorId;
 	FormId npcRaceFid = effRace.formId;
+	const NPCEntry* entry = FindNpc(npc);
+	const bool female = !entry || entry->isFemale;
 
 	// Pass 1: NPC's own WNAM (from all-plugin scan, remapped to main cache).
 	// npcSkinOverrides is built load-order-aware across every plugin in the
@@ -2572,13 +2231,13 @@ LeveledListData::BodyPartTextures LeveledListData::ResolveNpcBodyPartTextures(co
 			npcWnam = scIt->second;
 	}
 	if (npcWnam != 0)
-		FillPartTexturesFromArmo(npcWnam, npcRaceFid, armoCache, armaCache, txstCache, out);
+		FillPartTexturesFromArmo(npcWnam, npcRaceFid, female, armoCache, armaCache, txstCache, out);
 
 	// Pass 2: race's default skin ARMO for any slots still empty.
 	if (out.body[0].empty() || out.hands[0].empty() || out.feet[0].empty()) {
 		FormId raceWnam = effRace.skinArmoFormId;
 		if (raceWnam != 0)
-			FillPartTexturesFromArmo(raceWnam, npcRaceFid, armoCache, armaCache, txstCache, out);
+			FillPartTexturesFromArmo(raceWnam, npcRaceFid, female, armoCache, armaCache, txstCache, out);
 	}
 
 	wxLogMessage("ResolveNpcBodyPartTextures: NPC '%s' race='%s' raceFID=%016llX npcWNAM=%016llX -> body='%s' hands='%s' feet='%s'",
@@ -2598,49 +2257,34 @@ LeveledListData::BodyPartTextures LeveledListData::ResolveNpcBodyPartTextures(co
 // ---------------------------------------------------------------------------
 
 uint16_t LeveledListData::EnsureDynamicMaster(const std::string& pluginPath, int masterLoadDepth, bool noClobber) {
-	// If this plugin is already loaded as a main-ESP master, return its
-	// existing globalPluginIdx so callers encode FormIDs against the slot
-	// where the plugin's records are actually cached. Without this, an NPC
-	// override whose WNAM points into a main-ESP master would get encoded
-	// against a freshly-allocated dynamic slot whose cache is empty, and the
-	// lookup would miss even though the record IS cached (just under a
-	// different key).
-	auto baseLowerOf = [](const std::string& path) {
-		auto sep = path.find_last_of("/\\");
-		return ToLower((sep == std::string::npos) ? path : path.substr(sep + 1));
-	};
-	const std::string baseLower = baseLowerOf(pluginPath);
-	for (size_t i = 0; i < espMasters.size(); ++i) {
-		if (ToLower(espMasters[i]) == baseLower)
-			return static_cast<uint16_t>(i);
-	}
+	// If this plugin is already loaded (a main-ESP master, the main ESP or a
+	// dynamic master), return its existing globalPluginIdx so callers encode
+	// FormIDs against the slot where the plugin's records are actually cached.
 	// Matched by file name: callers resolve the same plugin to differently
 	// spelled paths (directory listing vs. case-insensitive lookup).
-	for (size_t i = 0; i < dynamicMasters.size(); ++i) {
-		if (baseLowerOf(dynamicMasters[i]) == baseLower)
-			return DynamicGlobalIdx(i);
-	}
-	// Allocate a new globalPluginIdx slot. The 16-bit ordinal space (65535
-	// plugins) is effectively unbounded for any realistic mod list, so the
-	// old "synthetic master space exhausted" failure mode is gone.
+	const std::string baseName = pluginPath.substr(pluginPath.find_last_of("/\\") + 1);
+	uint16_t loadedIdx = 0;
+	if (FindLoadedPlugin(baseName, loadedIdx))
+		return loadedIdx;
+	// Allocate a new globalPluginIdx slot.
 	size_t nextSlot = dynamicMasters.size();
 	uint16_t globalIdx = static_cast<uint16_t>(espMasters.size() + 1 + nextSlot);
-	if (globalIdx == 0xFFFF) {
-		wxLogWarning("EnsureDynamicMaster: 16-bit plugin space exhausted (%zu plugins loaded), refusing to load %s", static_cast<size_t>(globalIdx), pluginPath);
+	if (espMasters.size() + 1 + nextSlot >= kUnmappedSlotBase) {
+		wxLogError("EnsureDynamicMaster: plugin space exhausted (%zu plugins loaded), refusing to load %s", espMasters.size() + 1 + nextSlot, pluginPath);
 		return 0;
 	}
 	wxLogMessage("EnsureDynamicMaster: loading '%s' at globalPluginIdx=%u%s", pluginPath, static_cast<unsigned>(globalIdx), noClobber ? " (no-clobber)" : "");
 	dynamicMasters.push_back(pluginPath);
-	LoadRecordsFromESP(pluginPath, {"RACE", "ARMO", "ARMA", "TXST", "OTFT", "LVLI", "NPC_", "HDPT", "KYWD", "FACT", "CLAS", "CSTY", "VTYP", "WTHR", "CLMT", "WRLD", "IMGS"}, globalIdx, espMasters, masterLoadDepth, noClobber);
+	pluginIndexByName[ToLower(baseName)] = globalIdx;
+	LoadRecordsFromESP(pluginPath, kLoadedRecordTypes, globalIdx, masterLoadDepth, noClobber);
 	return globalIdx;
 }
 
 std::string LeveledListData::LookupGlobalPluginName(uint16_t globalIdx) const {
-	// Synth-slot fallback: bottom byte 0xFF, top byte is the original
-	// (un-remapped) master index inside the source plugin's master list.
-	// We never assign these via EnsureDynamicMaster, so they don't map to a
-	// real plugin on disk.
-	if ((globalIdx & 0xFFu) == 0xFFu)
+	// Synth-slot fallback: kUnmappedSlotBase | the original (un-remapped)
+	// master index inside the source plugin's master list. We never assign
+	// these via EnsureDynamicMaster, so they don't map to a real plugin on disk.
+	if (globalIdx >= kUnmappedSlotBase)
 		return {};
 	if (globalIdx < espMasters.size())
 		return espMasters[globalIdx];
@@ -2667,7 +2311,7 @@ std::string LeveledListData::LookupGlobalPluginName(uint16_t globalIdx) const {
 // Returns empty string if not found; caller falls back to alphabetical order.
 // ---------------------------------------------------------------------------
 
-static std::string FindSkyrimPluginsTxt(const std::string& baseDataPath) {
+std::string FindSkyrimPluginsTxt(const std::string& baseDataPath) {
 	auto tryPath = [](const std::string& p) -> std::string {
 		if (!p.empty() && wxFileName::FileExists(wxString::FromUTF8(p)))
 			return p;
@@ -2750,382 +2394,38 @@ static std::string FindSkyrimPluginsTxt(const std::string& baseDataPath) {
 }
 
 // ---------------------------------------------------------------------------
-// LoadAllActivePlugins — pre-load every ACTIVE plugin from the
-// user's Skyrim load order into the dynamic master pool so all ARMO/ARMA/TXST/
-// OTFT/LVLI/RACE/NPC_ records are resolvable from cache without any further
-// lazy expansion. The 16-bit plugin pool removes the historical 256-slot cap,
-// so we no longer need to be selective about which plugins to load.
-//
-// Load order: when Plugins.txt is available we iterate plugins in the user's
-// real load order so "later load wins" matches the game. Without Plugins.txt
-// we fall back to alphabetical filesystem order, which can pick the wrong
-// override winner among multiple conflicting plugins.
-//
-// Inactive plugins (not listed in Plugins.txt with a leading '*') are skipped:
-// they aren't part of the runtime load order so the game would never load
-// them, and loading them here would waste RAM and could let an inactive
-// override clobber an active winner.
+// LoadAllActivePlugins — load the rest of the active load order after the
+// main ESP's master chain, so every ARMO/ARMA/TXST/OTFT/LVLI/RACE/NPC_ record
+// is resolvable from cache. The plugins are read in load order without
+// overwriting the cache: the main ESP and its master chain keep their records.
+// Plugins that aren't active aren't part of the game's load order and are not
+// loaded.
 // ---------------------------------------------------------------------------
 
 void LeveledListData::LoadAllActivePlugins() {
 	if (baseDataPath.empty()) {
-		wxLogMessage("LoadAllActivePlugins: no baseDataPath set");
+		wxLogError("LoadAllActivePlugins: no game data folder");
 		return;
-	}
-
-	// Set of plugins already loaded (as masters or main ESP) — skip them.
-	std::unordered_set<std::string> alreadyLoaded;
-	for (auto& m : espMasters)
-		alreadyLoaded.insert(ToLower(m));
-	if (!espFilename.empty())
-		alreadyLoaded.insert(ToLower(espFilename));
-
-	// Parse Plugins.txt for the user's real load order. Active plugins are
-	// prefixed with '*'; we only care about active ones since inactive plugins
-	// aren't part of the runtime load order. Build a map: lowercase base name
-	// → load order index.
-	std::unordered_map<std::string, int> loadOrderRank;
-	std::string pluginsTxt = FindSkyrimPluginsTxt(baseDataPath);
-	if (!pluginsTxt.empty()) {
-		std::ifstream f(pluginsTxt);
-		std::string line;
-		int rank = 0;
-		while (std::getline(f, line)) {
-			if (!line.empty() && line.back() == '\r')
-				line.pop_back();
-			if (line.empty() || line.front() != '*')
-				continue;
-			std::string name = line.substr(1);
-			if (name.empty())
-				continue;
-			loadOrderRank[ToLower(name)] = rank++;
-		}
-		wxLogMessage("LoadAllActivePlugins: parsed Plugins.txt '%s' with %zu active entries", pluginsTxt, loadOrderRank.size());
-	}
-	else {
-		wxLogMessage("LoadAllActivePlugins: no Plugins.txt found; falling back to alphabetical order");
-	}
-
-	wxArrayString pluginFiles;
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esp", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esm", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esl", wxDIR_FILES);
-
-	// Sort plugins by Plugins.txt load order. Plugins not present in
-	// Plugins.txt are placed after all ordered plugins (still alphabetical
-	// among themselves via stable sort). When Plugins.txt isn't available the
-	// rank map is empty and the original alphabetical order is preserved.
-	std::vector<std::string> orderedPlugins;
-	orderedPlugins.reserve(pluginFiles.GetCount());
-	for (auto& p : pluginFiles)
-		orderedPlugins.push_back(p.ToStdString());
-
-	if (!loadOrderRank.empty()) {
-		std::stable_sort(orderedPlugins.begin(), orderedPlugins.end(), [&](const std::string& a, const std::string& b) {
-			auto baseOf = [](const std::string& s) {
-				auto pos = s.find_last_of("/\\");
-				return ToLower(pos == std::string::npos ? s : s.substr(pos + 1));
-			};
-			auto ia = loadOrderRank.find(baseOf(a));
-			auto ib = loadOrderRank.find(baseOf(b));
-			int ra = (ia == loadOrderRank.end()) ? INT_MAX : ia->second;
-			int rb = (ib == loadOrderRank.end()) ? INT_MAX : ib->second;
-			return ra < rb;
-		});
 	}
 
 	int considered = 0;
 	int loaded = 0;
 	int failed = 0;
-	int skippedInactive = 0;
-
-	// Eager load: every active plugin not already loaded, in load order.
-	// EnsureDynamicMaster is idempotent — a plugin that some prior plugin
-	// listed as a master may already be loaded by the time we reach it, in
-	// which case the call is a no-op. Plugins.txt order guarantees masters
-	// precede dependents (Bethesda load order rule enforced by mod managers),
-	// so each plugin's own master list is already cached as dynamic masters
-	// when remapFid runs, letting cross-references redirect cleanly.
-	for (auto& pluginPath : orderedPlugins) {
-		std::string base = wxFileName(wxString::FromUTF8(pluginPath)).GetFullName().ToStdString();
-		if (alreadyLoaded.count(ToLower(base)))
+	for (auto& plugin : GetEngineLoadOrder()) {
+		uint16_t globalIdx = 0;
+		if (FindLoadedPlugin(plugin.name, globalIdx))
 			continue;
-		if (!loadOrderRank.empty() && !loadOrderRank.count(ToLower(base))) {
-			// Plugin file exists on disk but is not active in the user's
-			// Skyrim load order — skip it. The game would never load it, so
-			// neither should we.
-			++skippedInactive;
-			continue;
-		}
 		++considered;
-		uint16_t idx = EnsureDynamicMaster(pluginPath, /*masterLoadDepth*/ 0, /*noClobber*/ true);
-		if (idx != 0)
+		const std::string path = PluginPath(plugin.name);
+		if (!path.empty() && EnsureDynamicMaster(path, /*masterLoadDepth*/ 0, /*noClobber*/ true) != 0)
 			++loaded;
-		else
-			++failed;
-	}
-
-	wxLogMessage("LoadAllActivePlugins: considered %d active plugins (%d skipped inactive); loaded %d, failed %d", considered, skippedInactive, loaded, failed);
-}
-
-// ---------------------------------------------------------------------------
-// ScanAllPluginsForNpcSkins — scan every ESP/ESM in Data dir for NPC_ WNAM
-// ---------------------------------------------------------------------------
-
-void LeveledListData::ScanAllPluginsForNpcSkins() {
-	npcSkinOverrides.clear();
-	npcSkinsScanned = true;
-
-	if (baseDataPath.empty()) {
-		wxLogMessage("ScanAllPluginsForNpcSkins: no baseDataPath set");
-		return;
-	}
-
-	// Build lookup: lowercase master name → index in espMasters
-	std::unordered_map<std::string, uint8_t> masterNameToIdx;
-	for (size_t i = 0; i < espMasters.size(); ++i)
-		masterNameToIdx[ToLower(espMasters[i])] = static_cast<uint8_t>(i);
-
-	// Vanilla-ESM names. We never let a record from one of these clobber an
-	// existing override from a non-vanilla plugin: scan order is alphabetical
-	// (NOT load order), so the engine's "last writer wins" semantics need a
-	// proxy. Real overrides live in mod ESPs/ESLs, so prefer them over reading
-	// the original NPC record back from the vanilla ESM.
-	auto isVanillaEsm = [](const std::string& pluginPath) {
-		static const std::array<const char*, 5> vanilla = {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"};
-		auto sep = pluginPath.find_last_of("/\\");
-		std::string base = (sep == std::string::npos) ? pluginPath : pluginPath.substr(sep + 1);
-		std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return std::tolower(c); });
-		for (auto* v : vanilla) {
-			if (base == v)
-				return true;
-		}
-		return false;
-	};
-
-	// Scan all plugin files in Data directory
-	wxArrayString pluginFiles;
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esp", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esm", wxDIR_FILES);
-	wxDir::GetAllFiles(wxString::FromUTF8(baseDataPath), &pluginFiles, "*.esl", wxDIR_FILES);
-
-	// Parse Plugins.txt to honor the user's real Skyrim load order. Active
-	// plugins are prefixed '*'. With this order, the last-write-wins semantic
-	// on npcSkinOverrides correctly picks the highest-priority override —
-	// matching the in-game winner. Without Plugins.txt order we'd pick an
-	// arbitrary alphabetical winner and skin/race choices would not match
-	// what the game actually loads.
-	std::unordered_map<std::string, int> loadOrderRank;
-	{
-		std::string pluginsTxt = FindSkyrimPluginsTxt(baseDataPath);
-		if (!pluginsTxt.empty()) {
-			std::ifstream f(pluginsTxt);
-			std::string line;
-			int rank = 0;
-			while (std::getline(f, line)) {
-				if (!line.empty() && line.back() == '\r')
-					line.pop_back();
-				if (line.empty() || line.front() != '*')
-					continue;
-				std::string name = line.substr(1);
-				if (name.empty())
-					continue;
-				loadOrderRank[ToLower(name)] = rank++;
-			}
-			wxLogMessage("ScanAllPluginsForNpcSkins: parsed Plugins.txt with %zu active entries", loadOrderRank.size());
-		}
 		else {
-			wxLogMessage("ScanAllPluginsForNpcSkins: no Plugins.txt found; using alphabetical order");
+			wxLogError("LoadAllActivePlugins: failed to load %s", plugin.name);
+			++failed;
 		}
 	}
 
-	std::vector<std::string> orderedPlugins;
-	orderedPlugins.reserve(pluginFiles.GetCount());
-	for (auto& p : pluginFiles)
-		orderedPlugins.push_back(p.ToStdString());
-
-	if (!loadOrderRank.empty()) {
-		std::stable_sort(orderedPlugins.begin(), orderedPlugins.end(), [&](const std::string& a, const std::string& b) {
-			auto baseOf = [](const std::string& s) {
-				auto pos = s.find_last_of("/\\");
-				return ToLower(pos == std::string::npos ? s : s.substr(pos + 1));
-			};
-			auto ia = loadOrderRank.find(baseOf(a));
-			auto ib = loadOrderRank.find(baseOf(b));
-			int ra = (ia == loadOrderRank.end()) ? INT_MAX : ia->second;
-			int rb = (ib == loadOrderRank.end()) ? INT_MAX : ib->second;
-			return ra < rb;
-		});
-	}
-
-	size_t pluginsWithNpcs = 0;
-	size_t skippedInactive = 0;
-
-	for (auto& pluginPath : orderedPlugins) {
-		auto sep = pluginPath.find_last_of("/\\");
-		std::string base = (sep == std::string::npos) ? pluginPath : pluginPath.substr(sep + 1);
-		std::string baseLower = ToLower(base);
-
-		// Skip inactive plugins: not in Plugins.txt → game would never load them.
-		if (!loadOrderRank.empty()) {
-			if (!loadOrderRank.count(baseLower)) {
-				++skippedInactive;
-				continue;
-			}
-		}
-
-		esp::ESPReader reader;
-		if (!reader.Load(pluginPath, {"NPC_"}))
-			continue;
-
-		auto npcs = reader.GetNPCs();
-		if (npcs.empty())
-			continue;
-		++pluginsWithNpcs;
-
-		auto& srcMasters = reader.GetMasters();
-		uint8_t selfIdx = static_cast<uint8_t>(srcMasters.size());
-
-		// Build remap: source ESP master idx → globalPluginIdx. All active
-		// plugins are loaded into either espMasters (main-ESP master chain)
-		// or dynamicMasters (eager LoadAllActivePlugins), so every name
-		// resolves. The lambda returns a full FormId (64-bit) — narrowing to
-		// uint32_t silently drops the top byte for any globalIdx above 0xFF.
-		auto lookupGlobalIdx = [&](const std::string& baseLower) -> uint16_t {
-			auto it = masterNameToIdx.find(baseLower);
-			if (it != masterNameToIdx.end())
-				return static_cast<uint16_t>(it->second);
-			for (size_t i = 0; i < dynamicMasters.size(); ++i) {
-				const std::string& dyn = dynamicMasters[i];
-				auto slash = dyn.find_last_of("/\\");
-				std::string dbase = ToLower(slash == std::string::npos ? dyn : dyn.substr(slash + 1));
-				if (dbase == baseLower)
-					return DynamicGlobalIdx(i);
-			}
-			return 0;
-		};
-
-		std::string pluginName = wxFileName(wxString::FromUTF8(pluginPath)).GetFullName().ToStdString();
-		uint16_t selfGlobalIdx = lookupGlobalIdx(ToLower(pluginName));
-
-		std::unordered_map<uint8_t, uint16_t> masterRemap;
-		for (size_t i = 0; i < srcMasters.size(); ++i) {
-			uint16_t g = lookupGlobalIdx(ToLower(srcMasters[i]));
-			if (g != 0 || ToLower(srcMasters[i]) == ToLower(espMasters.empty() ? std::string() : espMasters[0]))
-				masterRemap[static_cast<uint8_t>(i)] = g;
-		}
-
-		auto remapToMainSpace = [&](uint32_t fid) -> FormId {
-			if (fid == 0)
-				return 0;
-			uint8_t tb = (fid >> 24) & 0xFF;
-			uint32_t base = fid & 0x00FFFFFF;
-			if (tb == selfIdx)
-				return selfGlobalIdx == 0 ? FormId{0} : EncodeFormId(selfGlobalIdx, base);
-			auto it = masterRemap.find(tb);
-			if (it == masterRemap.end())
-				return 0;
-			return EncodeFormId(it->second, base);
-		};
-
-		for (auto& npc : npcs) {
-			// The override's identity is its FormID, not the EDID subrecord:
-			// the record's file index names the plugin that defines the NPC.
-			NpcKey key = NpcKeyOf(npc.formId, srcMasters, pluginName);
-			// Do NOT short-circuit on wnam==0 && race==0. Skyrim NPC overrides
-			// serialize the whole record, so an override that just edits AI or
-			// inventory still re-emits WNAM=0 when the override author didn't
-			// touch skin. The game's last-writer-wins applies to the whole
-			// record, so that later override must clear an earlier mod's WNAM
-			// override and revert to the race default — skipping the record
-			// here would leave the stale earlier override winning.
-
-			NpcSkinInfo info;
-			info.sourcePlugin = pluginPath;
-			info.remappedRace = remapToMainSpace(npc.raceFormId);
-			info.remappedWnam = remapToMainSpace(npc.wnamFormId);
-
-			// Don't let a record from a vanilla ESM (Skyrim.esm, Update.esm, ...)
-			// clobber an override we already recorded from a non-vanilla plugin.
-			// Scan order is alphabetical, so an ESM revisit AFTER a mod ESP would
-			// otherwise blow the override away — i.e. a mod's intentional
-			// override would be reset to vanilla just because the ESM happens
-			// to sort later in the directory listing.
-			bool currentIsVanilla = isVanillaEsm(pluginPath);
-			auto existing = npcSkinOverrides.find(key);
-			if (existing != npcSkinOverrides.end() && currentIsVanilla && !isVanillaEsm(existing->second.sourcePlugin)) {
-				continue;
-			}
-			npcSkinOverrides[key] = info;
-		}
-	}
-
-	wxLogMessage("ScanAllPluginsForNpcSkins: scanned %zu plugins (%zu with NPCs, %zu skipped inactive), %zu NPC skin overrides",
-				 orderedPlugins.size(),
-				 pluginsWithNpcs,
-				 skippedInactive,
-				 npcSkinOverrides.size());
-}
-
-// ---------------------------------------------------------------------------
-// ResolveSkinTexturesForNPC — on-demand skin texture resolution per NPC
-// ---------------------------------------------------------------------------
-
-std::array<std::string, 8> LeveledListData::ResolveSkinTexturesForNPC(const NpcKey& npc) {
-	std::array<std::string, 8> textures{};
-
-	// Lazy scan: first call triggers the all-plugins scan
-	if (!npcSkinsScanned)
-		ScanAllPluginsForNpcSkins();
-
-	// Look up NPC's race so we can prefer race-matching ARMAs (SkinNaked has one ARMA per race).
-	std::string raceEdid;
-	if (const NPCEntry* entry = FindNpc(npc))
-		raceEdid = entry->raceEditorId;
-	FormId npcRaceFid = 0;
-	if (!raceEdid.empty()) {
-		auto it = raceByEditorId.find(raceEdid);
-		if (it != raceByEditorId.end())
-			npcRaceFid = it->second;
-	}
-
-	// Helper: try the race's default skin ARMO as a last resort.
-	auto tryRaceFallback = [&](std::array<std::string, 8>& tex) {
-		if (!tex[0].empty())
-			return;
-		FormId raceWnam = GetRaceSkinArmo(raceEdid);
-		if (raceWnam != 0) {
-			tex = ResolveSkinTextures(raceWnam, npcRaceFid);
-			if (!tex[0].empty())
-				wxLogMessage("ResolveSkinTexturesForNPC: NPC '%s' race '%s' skin ARMO %016llX provided textures: %s",
-							 NpcKeyText(npc),
-							 raceEdid,
-							 static_cast<unsigned long long>(raceWnam),
-							 tex[0]);
-		}
-	};
-
-	auto ovIt = npcSkinOverrides.find(npc);
-	if (ovIt == npcSkinOverrides.end()) {
-		// No WNAM override known for this NPC → go straight to race fallback.
-		tryRaceFallback(textures);
-		return textures;
-	}
-
-	auto& info = ovIt->second;
-	textures = ResolveSkinTextures(info.remappedWnam, npcRaceFid);
-	if (!textures[0].empty()) {
-		wxLogMessage("ResolveSkinTexturesForNPC: NPC '%s' resolved (WNAM %016llX, race %016llX): %s",
-					 NpcKeyText(npc),
-					 static_cast<unsigned long long>(info.remappedWnam),
-					 static_cast<unsigned long long>(npcRaceFid),
-					 textures[0]);
-		return textures;
-	}
-	tryRaceFallback(textures);
-	if (textures[0].empty())
-		wxLogMessage("ResolveSkinTexturesForNPC: no body textures found for '%s'", NpcKeyText(npc));
-	return textures;
+	wxLogMessage("LoadAllActivePlugins: considered %d active plugins; loaded %d, failed %d", considered, loaded, failed);
 }
 
 // ---------------------------------------------------------------------------
@@ -3181,17 +2481,21 @@ const std::vector<EnginePlugin>& LeveledListData::GetEngineLoadOrder() {
 
 	std::vector<std::string> names;
 	std::unordered_set<std::string> listed;
-	auto add = [&](std::string name) {
+	std::unordered_set<std::string> official;
+	auto add = [&](std::string name, bool isOfficial) {
 		while (!name.empty() && (name.back() == '\r' || name.back() == ' '))
 			name.pop_back();
 		auto file = files.find(ToLower(name));
-		if (file != files.end() && listed.insert(file->first).second)
+		if (file != files.end() && listed.insert(file->first).second) {
 			names.push_back(file->second);
+			if (isOfficial)
+				official.insert(file->first);
+		}
 	};
 
 	static const char* baseGame[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
 	for (const char* name : baseGame)
-		add(name);
+		add(name, true);
 
 	std::filesystem::path dataFolder(baseDataPath);
 	if (!dataFolder.has_filename())
@@ -3201,7 +2505,7 @@ const std::vector<EnginePlugin>& LeveledListData::GetEngineLoadOrder() {
 		std::ifstream file(ccc);
 		std::string line;
 		while (std::getline(file, line))
-			add(line);
+			add(line, true);
 	}
 
 	const std::string pluginsTxt = FindSkyrimPluginsTxt(baseDataPath);
@@ -3212,7 +2516,7 @@ const std::vector<EnginePlugin>& LeveledListData::GetEngineLoadOrder() {
 		std::string line;
 		while (std::getline(file, line)) {
 			if (!line.empty() && line.front() == '*')
-				add(line.substr(1));
+				add(line.substr(1), false);
 		}
 	}
 
@@ -3241,6 +2545,7 @@ const std::vector<EnginePlugin>& LeveledListData::GetEngineLoadOrder() {
 		EnginePlugin plugin;
 		plugin.name = entry.name;
 		plugin.light = entry.light;
+		plugin.official = official.count(ToLower(entry.name)) != 0;
 		if (entry.light) {
 			if (nextLightIndex > 0xFFF) {
 				wxLogError("LeveledListData: Engine load order: more than 4096 light plugins; '%s' is left out", entry.name);

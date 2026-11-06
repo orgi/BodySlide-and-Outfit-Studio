@@ -602,6 +602,14 @@ static NPCRecord ParseNPC(const Record& rec, const ESPReader& reader) {
 			uint32_t acbsFlags = ReadLE<uint32_t>(acbs->data.data());
 			npc.isFemale = (acbsFlags & 0x00000001) != 0;
 		}
+		if (acbs->data.size() >= 20)
+			npc.templateFlags = ReadLE<uint16_t>(acbs->data.data() + 18);
+	}
+
+	// TPLT: template
+	if (auto* tplt = rec.GetSubrecord("TPLT")) {
+		if (tplt->data.size() >= 4)
+			npc.templateFormId = reader.GameFormId(ReadLE<uint32_t>(tplt->data.data()));
 	}
 
 	// WNAM: skin/worn armor FormID
@@ -928,8 +936,42 @@ bool ESPReader::Load(const std::string& filepath, const std::set<std::string>& r
 	if (localized)
 		stringTable = LoadPluginStrings(filepath);
 
+	// Records of these types only exist inside groups below the top level
+	// (cell blocks, cell / world / topic children).
+	static const std::set<std::string> nestedTypes = {"CELL", "REFR", "ACHR", "NAVM", "LAND", "INFO", "PGRE", "PHZD", "PMIS", "PARW", "PBAR", "PBEA", "PCON", "PFLA"};
+	bool skipNestedGroups = !recordTypes.empty();
+	for (auto& type : recordTypes) {
+		if (nestedTypes.count(type))
+			skipNestedGroups = false;
+	}
+
 	// Read all records
 	while (f.tellg() < fileSize && f.good()) {
+		// Records and groups that aren't asked for are skipped unread.
+		if (!recordTypes.empty()) {
+			uint8_t header[24];
+			std::streampos start = f.tellg();
+			if (!ReadExact(f, header, sizeof(header)))
+				break;
+			std::string type(reinterpret_cast<const char*>(header), 4);
+			uint32_t size = ReadLE<uint32_t>(header + 4);
+			if (type == "GRUP") {
+				uint32_t groupType = ReadLE<uint32_t>(header + 12);
+				std::string label(reinterpret_cast<const char*>(header + 8), 4);
+				bool skip = groupType == 0 ? recordTypes.count(label) == 0 : skipNestedGroups;
+				if (size < sizeof(header))
+					break;
+				if (skip)
+					f.seekg(start + static_cast<std::streamoff>(size));
+				continue;
+			}
+			if (recordTypes.count(type) == 0) {
+				f.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+				continue;
+			}
+			f.seekg(start);
+		}
+
 		auto out = ReadRecord(f);
 		if (out.result == ReadResult::Eof)
 			break;

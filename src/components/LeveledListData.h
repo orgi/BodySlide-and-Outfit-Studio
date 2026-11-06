@@ -40,6 +40,10 @@ using NpcKey = std::pair<std::string, uint32_t>;
 std::string NpcKeyText(const NpcKey& key);
 /// The NPC of a NpcKeyText(); an empty plugin if `text` isn't one.
 NpcKey ParseNpcKey(const std::string& text);
+/// The game's Plugins.txt; empty if it isn't found.
+std::string FindSkyrimPluginsTxt(const std::string& baseDataPath);
+/// The localized strings (.STRINGS) of a plugin from the archives; empty if there are none.
+std::unordered_map<uint32_t, std::string> LoadStringsFromBSA(const std::string& pluginFilename);
 
 /// One NPC from a vanilla ESM, for the head preview selector.
 struct NPCEntry {
@@ -88,7 +92,8 @@ struct OutfitPiece {
 	std::string name;	   // ARMO full name
 	std::string editorId;  // ARMO editor ID (fallback when FULL is empty)
 	FormId formId = 0;	   // ARMO FormID (global plugin-space)
-	std::string nifPath;   // MOD2 (female model) path, relative to Data/
+	std::string nifPath;   // worn model for female actors (ARMA MOD3, else MOD2), relative to Data/
+	std::string nifPathMale; // worn model for male actors (ARMA MOD2, else MOD3) of the same ARMA; empty with nifPath
 	std::string armorType; // "Light Armor", "Heavy Armor", "Clothing"
 	std::vector<int> bodySlots;
 	// Body slots declared by the source ARMA's BOD2/BODT flags. The ARMA flags
@@ -97,7 +102,8 @@ struct OutfitPiece {
 	// when their dismember partition is present in the ARMA's flag set; we
 	// mirror this in the previewer to hide rigging-only / collision shapes.
 	std::vector<int> armaBodySlots;
-	std::vector<TextureOverride> textureOverrides; // per-shape texture swaps from ARMA MO3S
+	std::vector<TextureOverride> textureOverrides;	   // per-shape texture swaps from ARMA MO3S (MO2S if it has no female model)
+	std::vector<TextureOverride> textureOverridesMale; // the same for nifPathMale: MO2S (MO3S if it has no male model or no MO2S)
 	// "Use Any" gating path. Each entry is a (groupId, variantIdx) gate the
 	// piece sits behind. Outermost gate first, innermost last. Empty when the
 	// piece is unconditional (direct OTFT child or under Use-All LVLIs only).
@@ -173,6 +179,34 @@ struct EnginePlugin {
 	bool light = false;		 // light plugins share index 0xFE and have a light index
 	uint8_t index = 0xFF;	 // 0xFE for light plugins
 	uint16_t lightIndex = 0; // light plugins only
+	bool official = false;	 // a base game master or a Creation Club plugin of Skyrim.ccc
+};
+
+/// A plugin that can take an NPC's override (see LeveledListData::GetNpcSkinEditInfo).
+struct OverrideTarget {
+	std::string name;		  // file name
+	std::string path;		  // full path
+	bool holdsNpc = false;	  // the plugin has the NPC's winning record
+	std::vector<std::string> missingMasters; // masters the plugin gets
+};
+
+/// What the body texture editor needs to know about an NPC.
+struct NpcSkinEditInfo {
+	std::string error;			  // why the NPC's skin can't be edited; empty if it can
+	std::string winnerPlugin;	  // plugin with the NPC's winning NPC_ record
+	std::string skinText;		  // the skin ARMO the NPC wears: "EditorID [plugin]"
+	bool female = false;		  // the skin texture of this sex is set (ARMA NAM1, else NAM0)
+	std::array<bool, 3> hasPart{}; // body / hands / feet: the skin has an ARMA for the NPC's race
+	std::vector<OverrideTarget> targets; // load order plugins that can take the override
+	std::vector<std::string> excluded;	 // later plugins that can't, with the reason
+};
+
+/// New texture sets for an NPC's skin. TX00-TX07 per body part (body, hands,
+/// feet); a part without a value keeps its textures.
+struct NpcSkinChange {
+	std::array<std::array<std::string, 8>, 3> textures{};
+	std::array<bool, 3> changed{};
+	std::array<bool, 3> modelSpaceNormals{}; // TXST flag Has Model Space Normal Map of a new set
 };
 
 /// A record as the engine has it once the active load order is loaded: the
@@ -203,8 +237,13 @@ struct EngineRecord {
 
 class LeveledListData {
 public:
-	/// Load a generated ESP file and its masters. Returns true on success.
+	/// Load a generated ESP file and its masters, then the rest of the active
+	/// load order. The ESP's records win. Returns true on success.
 	bool LoadESP(const std::string& filepath);
+
+	/// Load every plugin of the active load order (GetEngineLoadOrder), in
+	/// load order: the last plugin with a record wins, as in game.
+	bool LoadLoadOrder();
 
 	/// Get diagnostic info about the last load.
 	const std::string& GetLoadInfo() const { return loadInfo; }
@@ -215,11 +254,8 @@ public:
 	/// Get all loaded outfit entries.
 	const std::vector<OutfitEntry>& GetOutfits() const { return outfits; }
 
-	/// Load NPC_ records from vanilla ESMs found in baseDataPath.
-	/// Call after SetBaseDataPath(). Results are sorted by displayName.
-	void LoadNPCs();
-
-	/// Get the loaded NPC list.
+	/// The NPCs of the loaded plugins, sorted by displayName. Built by
+	/// LoadESP() / LoadLoadOrder() from the NPC_ records they read.
 	const std::vector<NPCEntry>& GetNPCs() const { return npcs; }
 
 	/// The loaded NPC with this key; null if there is none.
@@ -243,14 +279,11 @@ public:
 	/// then BSA/BA2 archives. Returns false if the file exists in neither.
 	bool ReadGameFile(const std::string& relativePath, std::vector<char>& outData) const;
 
-	/// Get the loaded ESP filename.
-	const std::string& GetFilename() const { return espFilename; }
+	/// True if a game data file exists loose (case-insensitive) or in an archive.
+	bool GameFileExists(const std::string& relativePath) const;
 
-	/// Resolve body skin textures for an NPC's WNAM (skin armor FormID).
-	/// Returns an array of 8 texture paths (TX00-TX07), empty strings for unresolved slots.
-	/// If npcRaceFormId is non-zero, ARMAs whose RNAM matches are preferred (game behavior:
-	/// SkinNaked has one ARMA per race, and the engine picks the one for the NPC's race).
-	std::array<std::string, 8> ResolveSkinTextures(FormId wnamFormId, FormId npcRaceFormId = 0) const;
+	/// Get the loaded ESP filename; empty when the load order alone is loaded.
+	const std::string& GetFilename() const { return espFilename; }
 
 	/// Resolve body/hands/feet NIF paths for an NPC's WNAM (skin armor FormID).
 	/// Returns relative paths (e.g. "meshes/actors/character/character assets/femalebody_1.nif")
@@ -262,16 +295,19 @@ public:
 		std::string feet;  // slot 37 (bit 7)
 	};
 	/// If npcRaceFormId is non-zero, ARMAs whose RNAM matches that race are preferred,
-	/// falling back to any ARMA if no race-matching one exists.
-	BodyNifPaths ResolveBodyNifPaths(FormId wnamFormId, bool highWeight, FormId npcRaceFormId = 0) const;
+	/// falling back to any ARMA if no race-matching one exists. The models are
+	/// the ones for the actor's sex (female: ARMA MOD3, male: MOD2), else the other's.
+	BodyNifPaths ResolveBodyNifPaths(FormId wnamFormId, bool highWeight, bool female, FormId npcRaceFormId = 0) const;
 
 	/// Resolve body/hands/feet NIF paths for an NPC with full fallback chain:
 	/// NPC's WNAM (per-slot) → race's WNAM (per-slot) → empty (caller fills defaults).
 	/// Returns paths in main-ESP FormID space (i.e. looked up in raceCache / armoCache).
 	BodyNifPaths ResolveNpcBodyNifPaths(const NpcKey& npc, bool highWeight);
 
-	/// Per-slot skin textures for an NPC (body / hands / feet).
-	/// Each sub-array is TX00-TX07 (diffuse, normal, glow, parallax, env, envMask, multilayer, specular).
+	/// Per-slot skin textures for an NPC (body / hands / feet): the skin texture
+	/// set of the NPC's sex (ARMA NAM1 for female NPCs, NAM0 for male ones).
+	/// Each sub-array is TX00-TX07 in TXST order (diffuse, normal, environment mask,
+	/// glow / subsurface, height, environment, multilayer, specular).
 	/// Empty entries mean "no override resolved — use NIF default".
 	/// Uses the same NPC→race fallback chain as ResolveNpcBodyNifPaths, plus ARMA race filtering.
 	struct BodyPartTextures {
@@ -288,10 +324,9 @@ public:
 	/// Returns 0 if the race is unknown or has no WNAM.
 	FormId GetRaceSkinArmo(const std::string& raceEditorId) const;
 
-	/// Effective race info for an NPC, taking into account any RNAM override
-	/// found by ScanAllPluginsForNpcSkins. Falls back to the vanilla race read
-	/// during LoadNPCs when no override is present (or the override can't be
-	/// remapped into the main-ESP cache).
+	/// Effective race info for an NPC: the race of its winning NPC_ record.
+	/// Falls back to the race's editor id recorded in its NPCEntry when the
+	/// race can't be remapped into the cache.
 	struct EffectiveRace {
 		FormId formId = 0;		   // race FormID in global plugin-space (raceCache key)
 		std::string editorId;	   // race editor id (raceByEditorId key)
@@ -330,48 +365,46 @@ public:
 	/// if the plugin isn't known.
 	std::string RecordKeyText(FormId formId) const;
 
-	/// Info about an NPC's skin override found by scanning all plugins.
-	/// All active plugins are loaded eagerly via LoadAllActivePlugins during
-	/// LoadESP, so both remappedWnam and remappedRace are always resolvable
-	/// at scan time — there is no lazy-resolve fallback.
+	/// The skin and race of an NPC's winning NPC_ record (the last plugin of
+	/// the load order with a record of the NPC; a main ESP outside the load
+	/// order after all of them).
 	struct NpcSkinInfo {
 		FormId remappedWnam = 0;  // WNAM remapped to global plugin-space (0 if the override reverts to race default)
 		FormId remappedRace = 0;  // RNAM remapped to global plugin-space (0 if no race override)
 		std::string sourcePlugin; // Full path to the ESP that defines this NPC override (load-order winner)
+		bool traitsFromTemplate = false; // TPLT with Use Traits: the engine takes race, sex and skin from the template
 	};
 
-	/// Scan ALL plugins in the Data directory for NPC_ WNAM overrides.
-	/// Populates npcSkinOverrides. Call after LoadESP() and LoadNPCs().
-	void ScanAllPluginsForNpcSkins();
-
-	/// Load every active plugin in the Data directory (per Plugins.txt) into
-	/// the dynamic-master cache exactly once. Plugins already in the main
-	/// ESP's master chain are skipped. After this runs every RACE / ARMO /
-	/// ARMA / TXST / OTFT / LVLI / NPC_ override the user's load order
-	/// produces is resolvable in our caches — no lazy-load path is needed.
-	/// Called once from LoadESP(); idempotent on repeat calls.
+	/// Load every plugin of the active load order (GetEngineLoadOrder) that
+	/// the main ESP's master chain didn't load, in load order, without
+	/// overwriting cached records. Called once from LoadESP().
 	void LoadAllActivePlugins();
 
-	/// Resolve skin textures for a specific NPC.
-	/// Uses the pre-scanned plugin data for on-demand ESP loading when needed.
-	std::array<std::string, 8> ResolveSkinTexturesForNPC(const NpcKey& npc);
-
-	/// Get NPC skin overrides map (NPC -> skin info from all plugins).
+	/// Get NPC skin overrides map (NPC -> skin info of its winning record).
 	const std::map<NpcKey, NpcSkinInfo>& GetNpcSkinOverrides() const { return npcSkinOverrides; }
 
 	/// Resolve an NPC's default outfit (DOFT) into an OutfitEntry suitable for
 	/// the previewer's existing render pipeline. Returns nullptr if the NPC has
 	/// no DOFT, the OTFT could not be remapped into our caches, or the OTFT is
 	/// unknown. The returned pointer is owned by an internal cache keyed by
-	/// NPC and is valid until the next LoadESP() or LoadNPCs() call.
+	/// NPC and is valid until the next LoadESP() / LoadLoadOrder() call.
 	const OutfitEntry* ResolveNpcDefaultOutfit(const NPCEntry& npc);
 
-	/// Scan every ESP/ESM in baseDataPath for natively-defined NPC_ records
-	/// and append them to the NPC list (in addition to the vanilla NPCs loaded
-	/// by LoadNPCs). Duplicates are skipped via the same (nativePlugin,
-	/// baseFormId) key LoadNPCs uses. Called on demand from the previewer's
-	/// "Load all NPCs" action because scanning every mod plugin is slow.
-	void LoadAllPluginNativeNPCs();
+	/// The NPC's skin as the body texture editor shows it, and the plugins
+	/// its override can be stored in (see docs/leveled-list-viewer.md →
+	/// Editing plugins).
+	NpcSkinEditInfo GetNpcSkinEditInfo(const NpcKey& npc);
+
+	/// Gives the NPC a skin with the changed texture sets and stores it with
+	/// the NPC's override in the plugin at `targetPath`: an existing plugin of
+	/// GetNpcSkinEditInfo().targets, or a new plugin (`create`, ESL-flagged
+	/// with `light`). An existing plugin is copied into `backupDir` first.
+	/// Updates the caches. False with `error` set if nothing was written.
+	bool SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change, const std::string& targetPath, bool create, bool light, const std::string& backupDir, std::string& error);
+
+	/// Appends a plugin to Plugins.txt as active (after copying Plugins.txt
+	/// into `backupDir`). False with `error` set if Plugins.txt wasn't changed.
+	bool ActivatePlugin(const std::string& pluginName, const std::string& backupDir, std::string& error);
 
 	/// The active load order the way the engine loads it: the base game's
 	/// masters, the Creation Club plugins of Skyrim.ccc, the active plugins of
@@ -389,21 +422,39 @@ public:
 	uint32_t FindEngineKeyword(const std::string& editorId) const;
 
 private:
+	/// Clears everything LoadESP() / LoadLoadOrder() build.
+	void ResetCaches();
+	/// Builds the outfit list from otftCache and fills loadInfo.
+	void BuildOutfitList(size_t pluginCount, size_t pluginsLoaded);
+	/// Remembers the NPC_ records of a loaded plugin for BuildNpcList().
+	/// `remap` turns the plugin's FormIDs into global plugin-space.
+	template<typename Remap>
+	void CollectNpcRecords(const esp::ESPReader& reader, const std::string& filepath, Remap remap);
+	/// Builds `npcs` and npcSkinOverrides from the collected NPC_ records.
+	void BuildNpcList();
+	/// Load order position of a plugin for picking an NPC's winning record;
+	/// plugins outside the load order (a main ESP) come after it.
+	size_t PluginRank(const std::string& pluginName);
+	/// The global plugin index of a loaded plugin by file name (any case).
+	bool FindLoadedPlugin(const std::string& pluginName, uint16_t& globalIdx) const;
+	/// The full path of a plugin of the Data folder; empty if there is none.
+	std::string PluginPath(const std::string& pluginName) const;
+	/// The full path of the plugin in a global plugin slot; empty if there is none.
+	std::string GlobalPluginPath(uint16_t globalIdx) const;
+	/// The NPC's skin as SaveNpcSkin() changes it (defined in LeveledListEdit.cpp).
+	struct SkinPlan;
+	bool PlanNpcSkin(const NpcKey& npc, SkinPlan& plan, std::string& error);
+
 	/// Adds the engine records of a loaded plugin (see FindEngineRecord).
 	void CacheEngineRecords(const esp::ESPReader& reader);
 	/// Load records from a single ESP/ESM into the caches.
-	/// masterIndex: the index of this file in the main ESP's master list.
-	/// mainMasters: the master list of the main ESP, used to remap cross-references.
+	/// globalPluginIdx: the slot of this file (see espMasters).
+	/// Cross-references are remapped by the names of the loaded plugins.
 	/// noClobber: when true, only fill cache entries that aren't already
 	///   present. Used for dependency-fill loads where the plugin being loaded
 	///   is lower in the actual load order than already-cached overrides, so
 	///   overwriting would invert "later load wins".
-	void LoadRecordsFromESP(const std::string& filepath,
-							const std::set<std::string>& types,
-							uint16_t globalPluginIdx,
-							const std::vector<std::string>& mainMasters,
-							int masterLoadDepth = 0,
-							bool noClobber = false);
+	void LoadRecordsFromESP(const std::string& filepath, const std::set<std::string>& types, uint16_t globalPluginIdx, int masterLoadDepth = 0, bool noClobber = false);
 
 	/// Load a non-master plugin's RACE/ARMO/ARMA/TXST records into our caches
 	/// so an NPC override that references a self-defined record (e.g. a mod
@@ -467,12 +518,38 @@ private:
 	std::unordered_map<FormId, struct CachedHeadPart> headPartCache; // remapped HDPT FormID → head part info
 	std::unordered_map<std::string, FormId> raceByEditorId;			 // editorId → remapped RACE FormID
 	std::map<NpcKey, FormId> npcSkinCache;							 // NPC → remapped WNAM FormID
-	std::map<NpcKey, NpcSkinInfo> npcSkinOverrides;					 // NPC → skin info from all plugins
+	std::map<NpcKey, NpcSkinInfo> npcSkinOverrides;					 // NPC → skin info of its winning record
 	std::map<NpcKey, size_t> npcIndexByKey;							 // NPC → index in `npcs`
 	/// Rebuilds npcIndexByKey after `npcs` changed.
 	void IndexNpcs();
+	/// One NPC_ record of one plugin, as CollectNpcRecords() read it.
+	struct NpcRecordInfo {
+		size_t rank = 0;		// PluginRank() of the plugin
+		std::string plugin;		// file name
+		std::string path;		// full path
+		uint32_t rawFormId = 0; // as the plugin stores it
+		std::string editorId;
+		std::string fullName;
+		bool isFemale = false;
+		bool hasQnam = false;
+		float qnam[3] = {1.0f, 1.0f, 1.0f};
+		FormId wnam = 0; // global plugin-space
+		FormId race = 0;
+		FormId doft = 0;
+		uint32_t doftRaw = 0;
+		bool traitsFromTemplate = false;
+	};
+	std::map<NpcKey, std::vector<NpcRecordInfo>> npcRecords;
+	// Global plugin index by lower-case file name, for espMasters, the main ESP and dynamicMasters.
+	std::unordered_map<std::string, uint16_t> pluginIndexByName;
+	// Plugins SaveNpcSkin() created (lower-case file names); until they are in the load order they come after it.
+	std::unordered_set<std::string> createdPlugins;
+	// Slots from this one on are no plugins: a FormID whose master the
+	// remapping didn't find gets slot 0xFF00 | its file index.
+	static constexpr uint16_t kUnmappedSlotBase = 0xFF00;
 	// Plugin pool used to encode FormIDs. The conceptual layout is:
 	//   globalPluginIdx 0 .. espMasters.size()-1          = main ESP's masters
+	//                                                       (LoadLoadOrder: the load order)
 	//   globalPluginIdx espMasters.size()                 = the main ESP itself
 	//   globalPluginIdx espMasters.size()+1 .. +N         = `dynamicMasters[N]`
 	// All cache keys (`FormId`) are encoded as
@@ -503,7 +580,6 @@ private:
 	std::unordered_set<FormId> mainEspRaceIds;
 	std::unordered_set<FormId> mainEspHdptIds;
 	bool mainEspLoaded = false;
-	bool npcSkinsScanned = false;
 
 	// Per-NPC default-outfit cache populated lazily by ResolveNpcDefaultOutfit.
 	// Keyed by NPC. Cleared in LoadESP / LoadNPCs because OTFT FormIDs
@@ -533,6 +609,7 @@ struct CachedArmo {
 	std::string modelMale;			 // MOD4  world/ground model
 	FormId templateId = 0;			 // TNAM — template armor FormID (0 = none)
 	std::vector<FormId> armatureIds; // MODL — ARMA references for worn meshes
+	uint16_t sourcePlugin = 0;		 // global plugin index of the plugin whose version is cached
 };
 
 struct CachedAlternateTexture {
@@ -553,11 +630,13 @@ struct CachedARMA {
 	// Whole-model skin texture set FormIDs (global plugin-space). NAM0=male, NAM1=female.
 	FormId skinTextureMale = 0;
 	FormId skinTextureFemale = 0;
+	uint16_t sourcePlugin = 0; // global plugin index of the plugin whose version is cached
 };
 
 struct CachedTXST {
 	std::string editorId;
-	std::string textures[8]; // TX00-TX07
+	std::string textures[8];   // TX00-TX07
+	uint16_t sourcePlugin = 0; // global plugin index of the plugin whose version is cached
 };
 
 struct CachedLVLI {

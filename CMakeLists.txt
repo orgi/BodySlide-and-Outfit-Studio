@@ -56,6 +56,7 @@ set(commonsources
 	src/files/TriFile.cpp
 	src/files/ESPWriter.cpp
 	src/files/ESPReader.cpp
+	src/files/ESPEditor.cpp
 	src/program/GroupManager.cpp
 	src/program/PresetSaveDialog.cpp
 	src/render/GLExtensions.cpp
@@ -101,11 +102,13 @@ set(BSsources
 	src/components/CommunityShaders.cpp
 	src/components/GameSky.cpp
 	src/components/LeveledListData.cpp
+	src/components/LeveledListEdit.cpp
 	src/files/HkxFile.cpp
 	src/program/BodySlideApp.cpp
 	src/program/NormalsGenDialog.cpp
 	src/program/PreviewWindow.cpp
 	src/program/LeveledListPreviewer.cpp
+	src/program/NpcSkinDialog.cpp
 	src/render/ContactShadows.cpp
 	src/render/GameLighting.cpp
 	src/ui/wxNormalsGenDlg.cpp
@@ -119,8 +122,10 @@ set(LLsources
 	src/components/CommunityShaders.cpp
 	src/components/GameSky.cpp
 	src/components/LeveledListData.cpp
+	src/components/LeveledListEdit.cpp
 	src/program/LeveledListApp.cpp
 	src/program/LeveledListPreviewer.cpp
+	src/program/NpcSkinDialog.cpp
 	src/render/ContactShadows.cpp
 	src/render/GameLighting.cpp
 	)

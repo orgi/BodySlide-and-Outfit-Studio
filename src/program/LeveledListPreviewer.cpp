@@ -5,6 +5,7 @@
 #include "LeveledListPreviewer.h"
 #include "../components/Anim.h"
 #include "BodySlideApp.h"
+#include "NpcSkinDialog.h"
 
 #include <algorithm>
 #include <cctype>
@@ -26,6 +27,14 @@
 using namespace nifly;
 
 wxDEFINE_EVENT(wxEVT_LEVELEDLIST_CLOSED, wxCommandEvent);
+
+namespace {
+// The NIF texture slot (BSShaderTextureSet) of each TXST texture: TXST order is
+// diffuse, normal, environment mask, glow / subsurface, height, environment,
+// multilayer, backlight / specular; NIF order is diffuse, normal, glow /
+// subsurface, height, environment, environment mask, multilayer, backlight.
+constexpr int kNifSlotOfTxst[8] = {0, 1, 5, 2, 3, 4, 6, 7};
+} // namespace
 
 extern ConfigurationManager Config;
 
@@ -85,7 +94,9 @@ public:
 wxBEGIN_EVENT_TABLE(LeveledListPreviewer, wxFrame)
 	EVT_CLOSE(LeveledListPreviewer::OnClose)
 	EVT_MENU(LeveledListPreviewer::ID_LoadESP, LeveledListPreviewer::OnLoadESP)
+	EVT_MENU(LeveledListPreviewer::ID_LoadOrder, LeveledListPreviewer::OnLoadLoadOrder)
 	EVT_MENU(LeveledListPreviewer::ID_ReloadESP, LeveledListPreviewer::OnReloadESP)
+	EVT_MENU(LeveledListPreviewer::ID_BodyTextures, LeveledListPreviewer::OnBodyTextures)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleUntextured, LeveledListPreviewer::OnToggleUntextured)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleBody, LeveledListPreviewer::OnToggleBody)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleWireframe, LeveledListPreviewer::OnToggleWireframe)
@@ -112,9 +123,14 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	// Menu bar
 	wxMenuBar* menuBar = new wxMenuBar();
 	wxMenu* fileMenu = new wxMenu();
-	fileMenu->Append(ID_LoadESP, _("&Open ESP...\tCtrl+O"), _("Load a generated leveled list ESP"));
-	fileMenu->Append(ID_ReloadESP, _("&Reload ESP\tCtrl+R"), _("Reload the current ESP file"));
+	fileMenu->Append(ID_LoadESP, _("&Open ESP...\tCtrl+O"), _("Show a generated leveled list ESP on top of the active load order"));
+	fileMenu->Append(ID_LoadOrder, _("&Load Order Only\tCtrl+L"), _("Show the active load order without an ESP on top"));
+	fileMenu->Append(ID_ReloadESP, _("&Reload\tCtrl+R"), _("Load the load order (and the ESP on top) again"));
 	menuBar->Append(fileMenu, _("&File"));
+
+	wxMenu* editMenu = new wxMenu();
+	editMenu->Append(ID_BodyTextures, _("NPC &Body Textures...\tCtrl+T"), _("Change the body textures of the selected NPC and store them in a plugin"));
+	menuBar->Append(editMenu, _("&Edit"));
 
 	wxMenu* viewMenu = new wxMenu();
 	viewMenu->AppendCheckItem(ID_ToggleUntextured, _("Show &Untextured Meshes\tU"), _("Show collision and other meshes without textures"));
@@ -266,10 +282,11 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	npcSearchCtrl->Bind(wxEVT_TEXT, &LeveledListPreviewer::OnNpcSearchChanged, this);
 	npcsSizer->Add(npcSearchCtrl, 0, wxEXPAND | wxALL, 5);
 
-	loadAllNpcsBtn = new wxButton(npcsTab, ID_LoadAllNpcs, _("Load all NPCs (incl. mod-native)"));
-	loadAllNpcsBtn->SetToolTip(_("Scan every plugin in Data/ for natively-defined NPC_ records and add them to the list. May be slow on large mod setups."));
-	loadAllNpcsBtn->Bind(wxEVT_BUTTON, &LeveledListPreviewer::OnLoadAllNpcs, this);
-	npcsSizer->Add(loadAllNpcsBtn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	bodyTexturesBtn_ = new wxButton(npcsTab, ID_BodyTextures, _("Body Textures..."));
+	bodyTexturesBtn_->SetToolTip(_("Change the body textures of the selected NPC and store them in a plugin"));
+	bodyTexturesBtn_->Bind(wxEVT_BUTTON, &LeveledListPreviewer::OnBodyTextures, this);
+	bodyTexturesBtn_->Disable();
+	npcsSizer->Add(bodyTexturesBtn_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
 	// Humanoid-only filter — hides creatures (Ice Wraith, Wolf, Dragon, etc.).
 	// A race counts as humanoid when its effective armor-race set includes
@@ -283,12 +300,11 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	});
 	npcsSizer->Add(npcHumanoidOnlyCheck, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
-	// Female-only filter — gated on the NPC's ACBS female flag. Since BodySlide
-	// is a female-body utility, the rendered body/outfit only really makes sense
-	// for female NPCs; checking this hides every male NPC.
+	// Female-only filter — gated on the NPC's ACBS female flag; checking this
+	// hides every male NPC.
 	npcFemaleOnlyCheck = new wxCheckBox(npcsTab, ID_NpcFemaleOnly, _("Female NPCs only"));
 	npcFemaleOnlyCheck->SetToolTip(
-		_("Hide male NPCs (ACBS female flag = 0). BodySlide renders female bodies/outfits, so male NPCs will appear with a female body unless filtered out."));
+		_("Hide male NPCs (ACBS female flag = 0). Male NPCs are shown with the male models and textures of their skin and outfit."));
 	npcFemaleOnlyCheck->SetValue(Config.GetIntValue("LLPreviewer/NpcFemaleOnly") != 0);
 	npcFemaleOnlyCheck->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
 		Config.SetValue("LLPreviewer/NpcFemaleOnly", npcFemaleOnlyCheck->GetValue() ? 1 : 0);
@@ -345,11 +361,10 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 
 	// Status bar
 	CreateStatusBar();
-	SetStatusText(_("Use File > Open ESP to load a leveled list plugin."));
+	SetStatusText(_("Loading the load order..."));
 
 	// Restore last directory from config
 	lastESPDirectory = wxString::FromUTF8(Config["LLPreviewer/LastESPDir"]);
-	std::string lastFile = Config["LLPreviewer/LastESPFile"];
 
 	// Restore window size and position
 	{
@@ -387,15 +402,6 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 		highWeightCheck->SetValue(useHighWeight);
 
 	Show();
-
-	// Offer to reload last ESP after window is shown
-	if (!lastFile.empty() && wxFileName::FileExists(lastFile)) {
-		CallAfter([this, lastFile]() {
-			if (wxMessageBox(wxString::Format(_("Reload last ESP?\n%s"), lastFile), _("Leveled List Previewer"), wxYES_NO | wxICON_QUESTION, this) == wxYES) {
-				LoadESPFile(lastFile);
-			}
-		});
-	}
 }
 
 LeveledListPreviewer::~LeveledListPreviewer() {}
@@ -471,6 +477,16 @@ void LeveledListPreviewer::OnShown() {
 		cbpcRunning_ = true;
 	}
 	UpdateActorMotion();
+
+	// Load the load order, with the last ESP on top if the user wants it again
+	CallAfter([this]() {
+		const std::string lastFile = Config["LLPreviewer/LastESPFile"];
+		if (!lastFile.empty() && wxFileName::FileExists(wxString::FromUTF8(lastFile)) &&
+			wxMessageBox(wxString::Format(_("Show the last ESP on top of the load order again?\n%s"), wxString::FromUTF8(lastFile)), _("Leveled List Previewer"), wxYES_NO | wxICON_QUESTION, this) == wxYES)
+			LoadESPFile(lastFile);
+		else
+			LoadESPFile(std::string());
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -518,12 +534,13 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 	data.SetBaseDataPath(baseGamePath);
 
 	wxBusyCursor wait;
-	// LoadESP replaces the entries these point at.
+	// LoadESP / LoadLoadOrder replace the entries these point at.
 	currentOutfit = nullptr;
 	npcDefaultOutfit_ = nullptr;
 	npcWigOptionsDirty_ = true;
-	if (!data.LoadESP(filepath)) {
-		wxMessageBox(_("Failed to load ESP file."), _("Error"), wxICON_ERROR);
+	skinPreview_.reset();
+	if (filepath.empty() ? !data.LoadLoadOrder() : !data.LoadESP(filepath)) {
+		wxMessageBox(filepath.empty() ? _("Failed to load the load order.") : _("Failed to load ESP file."), _("Error"), wxICON_ERROR);
 		return;
 	}
 
@@ -532,34 +549,31 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 	// Watch the directory containing the ESP so we catch both in-place writes
 	// (MODIFY) and rename-based writes (CREATE/RENAME), which is what most
 	// build tools use. File-level watches miss rename-based overwrites on Linux.
-	wxFileName espFileName = wxFileName::FileName(wxString::FromUTF8(filepath));
-	fsWatcher = std::make_unique<wxFileSystemWatcher>();
-	fsWatcher->SetOwner(this);
-	fsWatcher->Add(wxFileName::DirName(espFileName.GetPath()), wxFSW_EVENT_MODIFY | wxFSW_EVENT_CREATE | wxFSW_EVENT_RENAME);
+	fsWatcher.reset();
+	if (!filepath.empty()) {
+		wxFileName espFileName = wxFileName::FileName(wxString::FromUTF8(filepath));
+		fsWatcher = std::make_unique<wxFileSystemWatcher>();
+		fsWatcher->SetOwner(this);
+		fsWatcher->Add(wxFileName::DirName(espFileName.GetPath()), wxFSW_EVENT_MODIFY | wxFSW_EVENT_CREATE | wxFSW_EVENT_RENAME);
+	}
 
 	// Persist for next session
 	Config.SetValue("LLPreviewer/LastESPFile", filepath);
 	Config.SetValue("LLPreviewer/LastESPDir", lastESPDirectory.ToStdString());
 
-	// Load NPCs from vanilla ESMs for the head autocomplete (once per session is fine;
-	// only reload if the list is empty so repeated ESP reloads don't re-parse large ESMs)
-	if (data.GetNPCs().empty()) {
-		data.LoadNPCs();
-
-		// Build display→index map and populate autocomplete
-		npcByDisplay.clear();
-		wxArrayString npcNames;
-		auto& npcs = data.GetNPCs();
-		npcNames.reserve(npcs.size());
-		for (size_t i = 0; i < npcs.size(); ++i) {
-			npcByDisplay[npcs[i].displayName] = i;
-			npcNames.push_back(wxString::FromUTF8(npcs[i].displayName));
-		}
-		if (headCtrl)
-			headCtrl->AutoComplete(npcNames);
+	// The NPCs of the loaded plugins for the head autocomplete
+	npcByDisplay.clear();
+	wxArrayString npcNames;
+	auto& npcs = data.GetNPCs();
+	npcNames.reserve(npcs.size());
+	for (size_t i = 0; i < npcs.size(); ++i) {
+		npcByDisplay[npcs[i].displayName] = i;
+		npcNames.push_back(wxString::FromUTF8(npcs[i].displayName));
 	}
+	if (headCtrl)
+		headCtrl->AutoComplete(npcNames);
 
-	// Re-sync headCtrl's text: on startup OnShown runs before LoadNPCs, so a
+	// Re-sync headCtrl's text: on startup OnShown runs before the NPCs are loaded, so a
 	// persisted NPC could not yet be mapped to a display name.
 	if (headCtrl && !currentHeadNpc.first.empty()) {
 		const lldata::NPCEntry* npc = data.FindNpc(currentHeadNpc);
@@ -571,9 +585,13 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 	animActorDirty_ = true;
 	LoadGameSky();
 
-	SetStatusText(wxString::Format(_("Loaded %s — %s"), data.GetFilename(), data.GetLoadInfo()));
+	if (filepath.empty())
+		SetStatusText(wxString::Format(_("Loaded the load order — %s"), data.GetLoadInfo()));
+	else
+		SetStatusText(wxString::Format(_("Loaded %s on top of the load order — %s"), data.GetFilename(), data.GetLoadInfo()));
 	RefreshOutfitList();
 	RefreshNpcList();
+	UpdateBodyTexturesButton();
 
 	// Re-select the last outfit if one was persisted. Skip this when the NPC
 	// tab is the active one: RefreshNpcList already restored the NPC selection
@@ -610,9 +628,11 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 	}
 }
 
+void LeveledListPreviewer::OnLoadLoadOrder(wxCommandEvent& WXUNUSED(event)) {
+	LoadESPFile(std::string());
+}
+
 void LeveledListPreviewer::OnReloadESP(wxCommandEvent&) {
-	if (lastESPFilepath.empty())
-		return;
 	LoadESPFile(lastESPFilepath);
 }
 
@@ -755,8 +775,8 @@ void LeveledListPreviewer::RefreshNpcList() {
 	// effective armor-race set includes DefaultRace (0x19) — i.e. it can wear
 	// the same ARMA worn meshes as a default human.
 	constexpr uint32_t DEFAULT_RACE_FID = 0x00000019;
-	std::unordered_map<uint32_t, bool> raceIsHumanoid;
-	auto checkHumanoid = [&](uint32_t raceFid) -> bool {
+	std::unordered_map<lldata::FormId, bool> raceIsHumanoid;
+	auto checkHumanoid = [&](lldata::FormId raceFid) -> bool {
 		if (raceFid == 0)
 			return false;
 		auto it = raceIsHumanoid.find(raceFid);
@@ -850,28 +870,87 @@ void LeveledListPreviewer::OnNpcSelected(wxTreeEvent& event) {
 	}
 }
 
-void LeveledListPreviewer::OnLoadAllNpcs(wxCommandEvent& WXUNUSED(event)) {
-	wxBusyCursor wait;
-	SetStatusText(_("Scanning all plugins for NPC_ records..."));
-	wxYield();
-	size_t before = data.GetNPCs().size();
-	data.LoadAllPluginNativeNPCs();
-	size_t after = data.GetNPCs().size();
+void LeveledListPreviewer::UpdateBodyTexturesButton() {
+	const bool npcShown = !currentHeadNpc.first.empty() && data.FindNpc(currentHeadNpc) != nullptr;
+	if (bodyTexturesBtn_)
+		bodyTexturesBtn_->Enable(npcShown);
+	if (GetMenuBar())
+		GetMenuBar()->Enable(ID_BodyTextures, npcShown);
+}
 
-	// Rebuild the autocomplete map and refresh the NPC list.
-	npcByDisplay.clear();
-	wxArrayString npcNames;
-	auto& all = data.GetNPCs();
-	npcNames.reserve(all.size());
-	for (size_t i = 0; i < all.size(); ++i) {
-		npcByDisplay[all[i].displayName] = i;
-		npcNames.push_back(wxString::FromUTF8(all[i].displayName));
+void LeveledListPreviewer::ResolveNpcSkinTextures() {
+	npcBodyPartTextures = data.ResolveNpcBodyPartTextures(currentHeadNpc);
+	if (skinPreview_)
+		npcBodyPartTextures = *skinPreview_;
+	hasNpcSkinTextures = !npcBodyPartTextures.body[0].empty() || !npcBodyPartTextures.hands[0].empty() || !npcBodyPartTextures.feet[0].empty();
+}
+
+void LeveledListPreviewer::OnBodyTextures(wxCommandEvent& WXUNUSED(event)) {
+	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
+	if (!npc) {
+		wxMessageBox(_("Select an NPC first."), _("Body Textures"), wxICON_INFORMATION, this);
+		return;
 	}
-	if (headCtrl)
-		headCtrl->AutoComplete(npcNames);
-	RefreshNpcList();
+	lldata::NpcSkinEditInfo info;
+	{
+		wxBusyCursor wait;
+		info = data.GetNpcSkinEditInfo(currentHeadNpc);
+	}
+	if (!info.error.empty()) {
+		wxMessageBox(wxString::Format(_("The body textures of this NPC can't be changed:\n%s"), wxString::FromUTF8(info.error)), _("Body Textures"), wxICON_ERROR, this);
+		return;
+	}
 
-	SetStatusText(wxString::Format(_("Loaded %zu additional mod-native NPCs (total %zu)"), after - before, after));
+	// The texture sets the NPC shows: its skin's, else the ones of the body NIFs.
+	lldata::LeveledListData::BodyPartTextures current = data.ResolveNpcBodyPartTextures(currentHeadNpc);
+	std::array<bool, 3> modelSpace{};
+	const int slots[3] = {32, 33, 37};
+	for (int part = 0; part < 3; ++part) {
+		auto& textures = part == 0 ? current.body : part == 1 ? current.hands : current.feet;
+		for (auto& name : bodyShapeNames) {
+			auto slot = bodyShapeSourceSlot.find(name);
+			auto tinted = shapeIsSkinTinted.find(name);
+			if (slot == bodyShapeSourceSlot.end() || slot->second != slots[part] || tinted == shapeIsSkinTinted.end() || !tinted->second)
+				continue;
+			modelSpace[part] = bodyShapeModelSpace_[name];
+			auto nifTextures = shapeTexFiles.find(name);
+			if (!textures[0].empty() || nifTextures == shapeTexFiles.end())
+				break;
+			for (int i = 0; i < 8; ++i) {
+				std::string path = nifTextures->second.size() > static_cast<size_t>(kNifSlotOfTxst[i]) ? nifTextures->second[kNifSlotOfTxst[i]] : std::string();
+				std::replace(path.begin(), path.end(), '\\', '/');
+				std::string lower = path;
+				std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				auto pos = lower.rfind("/textures/");
+				if (pos != std::string::npos)
+					path = path.substr(pos + 10);
+				else if (lower.rfind("textures/", 0) == 0)
+					path = path.substr(9);
+				std::replace(path.begin(), path.end(), '/', '\\');
+				textures[i] = path;
+			}
+			break;
+		}
+	}
+
+	std::string dataPath = Config["GameDataPath"];
+	if (!dataPath.empty() && dataPath.back() != '/' && dataPath.back() != '\\')
+		dataPath += '/';
+	const lldata::NPCEntry npcCopy = *npc;
+	NpcSkinDialog dialog(this, data, npcCopy, info, current, modelSpace, dataPath, Config["AppDir"] + "/PluginBackups", [this, npcCopy](const NpcSkinDialog::Textures* preview) {
+		if (preview)
+			skinPreview_ = *preview;
+		else
+			skinPreview_.reset();
+		if (const lldata::NPCEntry* shown = data.FindNpc(npcCopy.Key()))
+			SelectNpc(*shown, /*loadDefaultOutfit*/ false);
+	});
+	if (dialog.ShowModal() != wxID_OK)
+		return;
+	skinPreview_.reset();
+	if (const lldata::NPCEntry* shown = data.FindNpc(npcCopy.Key()))
+		SelectNpc(*shown, /*loadDefaultOutfit*/ false);
+	SetStatusText(wxString::Format(_("Saved the body textures of %s in %s"), wxString::FromUTF8(npcCopy.displayName), wxString::FromUTF8(dialog.SavedPlugin())));
 }
 
 void LeveledListPreviewer::OnViewTabChanged(wxBookCtrlEvent& event) {
@@ -1037,13 +1116,14 @@ bool LeveledListPreviewer::LoadNifFromPath(const std::string& relativePath, cons
 			}
 
 			// Record whether the shape's BSLightingShaderProperty has Skin Tint
-			// enabled. The game engine forces the NPC's NAM1 skin textures + QNAM
+			// enabled. The game engine forces the NPC's skin textures (NAM1 / NAM0) + QNAM
 			// tint onto skin-tinted shapes regardless of dismember partition or
 			// alt-tex entries; non-skin-tinted shapes keep their NIF-embedded
 			// BSShaderTextureSet untouched.
 			NiShader* shader = nif.GetShader(shape);
 			bool skinTinted = shader && shader->IsSkinTinted();
 			shapeIsSkinTinted[m->shapeName] = skinTinted;
+			bodyShapeModelSpace_[m->shapeName] = shader && shader->IsModelSpace();
 			if (auto* bslsp = dynamic_cast<BSLightingShaderProperty*>(shader)) {
 				wxLogMessage("  Body shape '%s' skinTinted=%d bslspShaderType=%u SF1=0x%08X SF2=0x%08X tint=(%.3f,%.3f,%.3f) clamp=%u alpha=%.3f",
 							 m->shapeName,
@@ -1219,17 +1299,18 @@ void LeveledListPreviewer::LoadBodyMeshes() {
 			for (int i = 0; i < 8; ++i) {
 				if (src[i].empty())
 					continue;
+				const int slot = kNifSlotOfTxst[i];
 				std::string path = src[i];
 				std::replace(path.begin(), path.end(), '\\', '/');
 				if (path.find("textures/") == std::string::npos)
 					path = "textures/" + path;
 				std::string fullPath = baseGamePath + path;
 				if (wxFileName::FileExists(fullPath)) {
-					tf[i] = fullPath;
+					tf[slot] = fullPath;
 				}
 				else {
 					std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(baseGamePath, path);
-					tf[i] = resolved.empty() ? fullPath : resolved;
+					tf[slot] = resolved.empty() ? fullPath : resolved;
 				}
 			}
 			return tf;
@@ -1259,7 +1340,7 @@ void LeveledListPreviewer::LoadBodyMeshes() {
 					m->material = glMat;
 					shapeMaterials[name] = glMat;
 					gls.UpdateShaders(m);
-					wxLogMessage("LeveledListPreviewer: Applied NPC %s skin texture to '%s': %s", slotLabel, name, texFiles[0]);
+					wxLogMessage("LeveledListPreviewer: Applied NPC %s skin texture to '%s': %s (subsurface '%s')", slotLabel, name, texFiles[0], texFiles[2]);
 				}
 			}
 
@@ -1270,8 +1351,8 @@ void LeveledListPreviewer::LoadBodyMeshes() {
 				m->color = nifly::Vector3(npcTintR, npcTintG, npcTintB);
 		};
 
-		// Game-accurate skin retexture: the engine forces the NPC's NAM1
-		// skin TXST (and QNAM tint) onto shapes whose BSLightingShaderProperty
+		// Game-accurate skin retexture: the engine forces the NPC's skin TXST
+		// (NAM1 / NAM0, and QNAM tint) onto shapes whose BSLightingShaderProperty
 		// has Skin Tint enabled (bslspShaderType == BSLSP_SKINTINT). All other
 		// shapes — including secondary anatomy shapes (3BA vagina/anus) that
 		// share partition 32 with the body but carry their own non-skin-tint
@@ -1391,17 +1472,18 @@ void LeveledListPreviewer::ReconcileBodyAndOutfitShapes() {
 		for (int i = 0; i < 8; ++i) {
 			if (src[i].empty())
 				continue;
+			const int slot = kNifSlotOfTxst[i];
 			std::string path = src[i];
 			std::replace(path.begin(), path.end(), '\\', '/');
 			if (path.find("textures/") == std::string::npos)
 				path = "textures/" + path;
 			std::string fullPath = baseGamePath + path;
 			if (wxFileName::FileExists(fullPath)) {
-				tf[i] = fullPath;
+				tf[slot] = fullPath;
 			}
 			else {
 				std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(baseGamePath, path);
-				tf[i] = resolved.empty() ? fullPath : resolved;
+				tf[slot] = resolved.empty() ? fullPath : resolved;
 			}
 		}
 		return tf;
@@ -1429,7 +1511,7 @@ void LeveledListPreviewer::ReconcileBodyAndOutfitShapes() {
 				m->material = glMat;
 				shapeMaterials[name] = glMat;
 				gls.UpdateShaders(m);
-				wxLogMessage("ReconcileBodyAndOutfitShapes: Applied NPC %s skin texture to outfit shape '%s': %s", slotLabel, name, texFiles[0]);
+				wxLogMessage("ReconcileBodyAndOutfitShapes: Applied NPC %s skin texture to outfit shape '%s': %s (subsurface '%s')", slotLabel, name, texFiles[0], texFiles[2]);
 			}
 		}
 		if (hasNpcTint)
@@ -1454,7 +1536,7 @@ void LeveledListPreviewer::ReconcileBodyAndOutfitShapes() {
 	};
 
 	// Game-accurate retexture for outfit shapes: only shapes whose
-	// BSLightingShaderProperty has Skin Tint enabled receive the NPC's NAM1
+	// BSLightingShaderProperty has Skin Tint enabled receive the NPC's
 	// skin TXST + QNAM tint. Slot routing is by dismember partition (32/33/37).
 	// Non-skin-tinted outfit shapes keep their NIF-embedded BSShaderTextureSet,
 	// which is what the engine does too.
@@ -1801,6 +1883,8 @@ void LeveledListPreviewer::OnHeadEntered(wxCommandEvent& WXUNUSED(event)) {
 		ClearHeadMeshes();
 		ClearNpcWig();
 		currentHeadNpc = {};
+		skinPreview_.reset();
+		UpdateBodyTexturesButton();
 		UpdateNpcWigOptions();
 		RefreshWigChoice();
 		hasNpcSkinTextures = false;
@@ -1860,8 +1944,8 @@ void LeveledListPreviewer::SelectNpc(const lldata::NPCEntry& npc, bool loadDefau
 	const std::string& logName = !npc.fullName.empty() ? npc.fullName : npc.editorId;
 
 	// Resolve per-slot NPC skin textures (body / hands / feet independently).
-	npcBodyPartTextures = data.ResolveNpcBodyPartTextures(currentHeadNpc);
-	hasNpcSkinTextures = !npcBodyPartTextures.body[0].empty() || !npcBodyPartTextures.hands[0].empty() || !npcBodyPartTextures.feet[0].empty();
+	ResolveNpcSkinTextures();
+	UpdateBodyTexturesButton();
 
 	if (hasNpcSkinTextures) {
 		std::string skinLog = "LeveledListPreviewer: NPC '" + logName + "' skin resolved — body='" + npcBodyPartTextures.body[0] + "' hands='" + npcBodyPartTextures.hands[0]
@@ -1932,6 +2016,10 @@ void LeveledListPreviewer::SelectNpc(const lldata::NPCEntry& npc, bool loadDefau
 				SetStatusText(
 					wxString::Format(_("NPC '%s' default outfit unresolvable (defined in '%s')"), wxString::FromUTF8(logName), wxString::FromUTF8(npc.defaultOutfitSourcePlugin)));
 		}
+	}
+	else if (currentOutfit && outfitShownMale_ != ShowsMaleActor()) {
+		// The outfit on display is loaded again with the models for the new NPC's sex.
+		LoadOutfitMeshes(*currentOutfit);
 	}
 	else {
 		// The outfit on display stays, the wig is the new NPC's.
@@ -2447,6 +2535,7 @@ void LeveledListPreviewer::OnOutfitSelected(wxTreeEvent& event) {
 void LeveledListPreviewer::LoadOutfitMeshes(const lldata::OutfitEntry& outfit) {
 	wxLogMessage("LoadOutfitMeshes: outfit='%s' pieces=%zu showBody=%d", outfit.name.c_str(), outfit.pieces.size(), showBody ? 1 : 0);
 	currentOutfit = &outfit;
+	outfitShownMale_ = ShowsMaleActor();
 
 	if (canvas && context)
 		canvas->SetCurrent(*context);
@@ -2581,8 +2670,7 @@ void LeveledListPreviewer::LoadOutfitMeshes(const lldata::OutfitEntry& outfit) {
 
 				// Resolve per-slot NPC skin + QNAM tint if not yet done
 				if (!hasNpcSkinTextures && !hasNpcTint) {
-					npcBodyPartTextures = data.ResolveNpcBodyPartTextures(currentHeadNpc);
-					hasNpcSkinTextures = !npcBodyPartTextures.body[0].empty() || !npcBodyPartTextures.hands[0].empty() || !npcBodyPartTextures.feet[0].empty();
+					ResolveNpcSkinTextures();
 					hasNpcTint = npc.hasTint;
 					if (hasNpcTint) {
 						npcTintR = npc.tintR / 255.0f;
@@ -2792,29 +2880,43 @@ static void SaveNpcWigChoice(const std::string& npcKey, const std::string& wigKe
 	Config.SetValue("LLPreviewer/NpcWigs", text);
 }
 
+bool LeveledListPreviewer::ShowsMaleActor() const {
+	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
+	return npc && !npc->isFemale;
+}
+
+const std::string& LeveledListPreviewer::PieceNif(const lldata::OutfitPiece& piece) const {
+	return ShowsMaleActor() && !piece.nifPathMale.empty() ? piece.nifPathMale : piece.nifPath;
+}
+
+const std::vector<lldata::TextureOverride>& LeveledListPreviewer::PieceTextureOverrides(const lldata::OutfitPiece& piece) const {
+	return ShowsMaleActor() && !piece.nifPathMale.empty() ? piece.textureOverridesMale : piece.textureOverrides;
+}
+
 bool LeveledListPreviewer::IsWigPiece(const lldata::OutfitPiece& piece) {
-	if (piece.nifPath.empty() || !OnlyHairSlots(piece.bodySlots))
+	const std::string& nifPath = PieceNif(piece);
+	if (nifPath.empty() || !OnlyHairSlots(piece.bodySlots))
 		return false;
 	// IsWigModel's slot condition holds for every piece that gets here, so the
 	// result depends on the NIF only.
-	auto cached = wigModelCache_.find(piece.nifPath);
+	auto cached = wigModelCache_.find(nifPath);
 	if (cached != wigModelCache_.end())
 		return cached->second;
 	bool wig = false;
 	std::vector<char> bytes;
-	if (!data.ReadGameFile(piece.nifPath, bytes)) {
-		wxLogWarning("IsWigPiece: NIF of '%s' not found: %s", piece.name, piece.nifPath);
+	if (!data.ReadGameFile(nifPath, bytes)) {
+		wxLogWarning("IsWigPiece: NIF of '%s' not found: %s", piece.name, nifPath);
 	}
 	else {
 		std::string content(bytes.data(), bytes.size());
 		std::istringstream stream(content, std::istringstream::binary);
 		NifFile nif;
 		if (nif.Load(stream) != 0)
-			wxLogError("IsWigPiece: Failed to read NIF of '%s': %s", piece.name, piece.nifPath);
+			wxLogError("IsWigPiece: Failed to read NIF of '%s': %s", piece.name, nifPath);
 		else
 			wig = IsWigModel(piece, nif);
 	}
-	wigModelCache_[piece.nifPath] = wig;
+	wigModelCache_[nifPath] = wig;
 	return wig;
 }
 
@@ -3203,7 +3305,7 @@ bool LeveledListPreviewer::AddNifShapeTextures(NifFile* fromNif, const std::stri
 				&& std::equal(ovr.shapeName.begin(), ovr.shapeName.end(), shapeName.begin(), [](char a, char b) { return std::tolower(a) == std::tolower(b); })) {
 				for (int i = 0; i < 8; i++) {
 					if (!ovr.textures[i].empty())
-						texFiles[i] = ovr.textures[i];
+						texFiles[kNifSlotOfTxst[i]] = ovr.textures[i];
 				}
 				break;
 			}
@@ -3438,7 +3540,7 @@ void LeveledListPreviewer::PopulateVariantSubtree(wxTreeCtrl* tree, wxTreeItemId
 	if (currentOutfit) {
 		for (size_t i = 0; i < currentOutfit->pieces.size(); ++i) {
 			auto& p = currentOutfit->pieces[i];
-			if (p.nifPath.empty())
+			if (PieceNif(p).empty())
 				continue;
 			if (!renderPieceIdx_.empty() && !renderPieceIdx_.count(i))
 				continue;
@@ -3645,15 +3747,16 @@ void LeveledListPreviewer::EnsurePiecesLoadedForActivePath() {
 }
 
 void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piece, std::vector<std::string>& shapeNames, const std::string& namePrefix, int& loadedCount, ActorAnimation::WornCheck worn) {
-	if (piece.nifPath.empty()) {
+	const std::string& nifPath = PieceNif(piece);
+	if (nifPath.empty()) {
 		wxLogMessage("  Piece '%s' [%08X]: no model path, skipping", piece.name, piece.formId);
 		return;
 	}
 
-	wxLogMessage("  Piece '%s' [%08X]: nifPath=%s (path depth=%zu)", piece.name, piece.formId, piece.nifPath, piece.useAnyPath.size());
+	wxLogMessage("  Piece '%s' [%08X]: nifPath=%s (path depth=%zu)", piece.name, piece.formId, nifPath, piece.useAnyPath.size());
 
 	// When in low weight mode, try the _0.nif variant of the piece
-	std::string piecePath = piece.nifPath;
+	std::string piecePath = nifPath;
 	if (!useHighWeight && piecePath.size() > 6) {
 		std::string ending = piecePath.substr(piecePath.size() - 6);
 		std::string endingLower = ending;
@@ -3750,7 +3853,8 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		}
 
 		m->CreateBuffers();
-		const std::vector<lldata::TextureOverride>* overrides = piece.textureOverrides.empty() ? nullptr : &piece.textureOverrides;
+		const std::vector<lldata::TextureOverride>& pieceOverrides = PieceTextureOverrides(piece);
+		const std::vector<lldata::TextureOverride>* overrides = pieceOverrides.empty() ? nullptr : &pieceOverrides;
 		// Pass original shapeName for texture override matching (overrides use NIF shape names)
 		bool hasTexture = AddNifShapeTextures(&nif, shapeName, overrides, m->shapeName);
 		if (!hasTexture) {
@@ -3866,7 +3970,7 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 
 			// Record the shape's Skin Tint flag (BSLightingShaderProperty).
 			// Outfit shapes marked skin-tinted receive the NPC's slot-resolved
-			// NAM1 skin TXST + QNAM tint in ReconcileBodyAndOutfitShapes; all
+			// skin TXST (NAM1 / NAM0) + QNAM tint in ReconcileBodyAndOutfitShapes; all
 			// other outfit shapes keep their NIF-embedded textures.
 			NiShader* outfitShader = nif.GetShader(nifShape);
 			bool outfitSkinTinted = outfitShader && outfitShader->IsSkinTinted();

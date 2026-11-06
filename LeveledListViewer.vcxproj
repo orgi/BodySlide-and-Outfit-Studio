@@ -236,6 +236,7 @@
     <ClInclude Include="src\components\CommunityShaders.h" />
     <ClInclude Include="src\components\GameSky.h" />
     <ClInclude Include="src\components\LeveledListData.h" />
+    <ClInclude Include="src\files\ESPEditor.h" />
     <ClInclude Include="src\files\ESPReader.h" />
     <ClInclude Include="src\files\HkxFile.h" />
     <ClInclude Include="src\files\MaterialFile.h" />
@@ -244,6 +245,7 @@
     <ClInclude Include="src\files\wxDDSImage.h" />
     <ClInclude Include="src\program\LeveledListApp.h" />
     <ClInclude Include="src\program\LeveledListPreviewer.h" />
+    <ClInclude Include="src\program\NpcSkinDialog.h" />
     <ClInclude Include="src\render\GLExtensions.h" />
     <ClInclude Include="src\render\GLMaterial.h" />
     <ClInclude Include="src\render\GLOffscreenBuffer.h" />
@@ -288,6 +290,8 @@
     <ClCompile Include="src\components\CommunityShaders.cpp" />
     <ClCompile Include="src\components\GameSky.cpp" />
     <ClCompile Include="src\components\LeveledListData.cpp" />
+    <ClCompile Include="src\components\LeveledListEdit.cpp" />
+    <ClCompile Include="src\files\ESPEditor.cpp" />
     <ClCompile Include="src\files\ESPReader.cpp" />
     <ClCompile Include="src\files\HkxFile.cpp" />
     <ClCompile Include="src\files\MaterialFile.cpp" />
@@ -296,6 +300,7 @@
     <ClCompile Include="src\files\wxDDSImage.cpp" />
     <ClCompile Include="src\program\LeveledListApp.cpp" />
     <ClCompile Include="src\program\LeveledListPreviewer.cpp" />
+    <ClCompile Include="src\program\NpcSkinDialog.cpp" />
     <ClCompile Include="src\render\GLExtensions.cpp" />
     <ClCompile Include="src\render\GLMaterial.cpp" />
     <ClCompile Include="src\render\GLOffscreenBuffer.cpp" />
