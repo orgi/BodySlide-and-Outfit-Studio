@@ -27,14 +27,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "../utils/Log.h"
 #include "GroupManager.h"
 #include "PresetSaveDialog.h"
+#include "LeveledListPreviewer.h"
 #include "PreviewWindow.h"
 #include "../ui/wxStateButton.h"
 
 #include "../FSEngine/FSEngine.h"
 #include "../FSEngine/FSManager.h"
 
+#include <unordered_set>
+
 #include <wx/clrpicker.h>
 #include <wx/cmdline.h>
+#include <wx/combobox.h>
 #include <wx/collpane.h>
 #include <wx/dcbuffer.h>
 #include <wx/dir.h>
@@ -59,6 +63,7 @@ class BodySlideApp : public wxApp {
 	/* UI Managers */
 	BodySlideFrame* sliderView = nullptr;
 	PreviewWindow* preview = nullptr;
+	LeveledListPreviewer* llPreviewer = nullptr;
 
 	/* Command-Line Arguments */
 	std::vector<std::string> cmdGroupBuild;
@@ -79,17 +84,20 @@ class BodySlideApp : public wxApp {
 	/* Data Items */
 	std::map<std::string, std::string, case_insensitive_compare> outfitNameSource; // All currently defined outfits.
 	std::vector<std::string> outfitNameOrder;									   // All currently defined outfits, in their order of appearance.
-	std::vector<std::string> outfitHasZaps;										   // All currently defined outfits that have visible zaps.
+	std::unordered_set<std::string> outfitHasZaps;								   // All currently defined outfits that have visible zaps.
 	std::map<std::string, std::vector<std::string>> groupMembers;				   // All currently defined groups.
 	std::map<std::string, std::string> groupAlias;								   // Group name aliases.
 	std::vector<std::string> ungroupedOutfits;									   // Outfits without a group.
 	std::vector<std::string> filteredOutfits;									   // Filtered outfit names.
+	std::vector<std::string> cachedPopulatedOutfits;							   // Last list sent to the outfit wxChoice (for change detection).
 	std::vector<std::string> presetGroups;
 	std::vector<std::string> allGroups;
 	SliderSetGroupCollection gCollection;
 
 	/* Cache */
 	std::map<std::string, nifly::NifFile, case_insensitive_compare> refNormalsCache; // Cache for reference normals files
+	std::vector<std::string> lastDisplayedOutfits;									 // Cache of previously displayed outfit list
+	std::string lastOutfitSelect;													 // Cache of previously selected outfit
 
 	std::string previewBaseName;
 	std::string previewSetName;
@@ -175,7 +183,7 @@ public:
 					  std::vector<nifly::Vector3>& verts,
 					  std::vector<uint16_t>& zapidx,
 					  std::vector<nifly::Vector2>* uvs = nullptr);
-	bool WriteMorphTRI(const std::string& triPath, SliderSet& sliderSet, nifly::NifFile& nif, std::unordered_map<std::string, std::vector<uint16_t>>& zapIndices);
+	bool WriteMorphTRI(const std::string& triPath, SliderSet& sliderSet, nifly::NifFile& nif, std::unordered_map<std::string, std::vector<uint16_t>>& zapIndices, DiffDataSets* diffData = nullptr);
 
 	void CopySliderValues(bool toHigh);
 	void ShowPreview();
@@ -188,6 +196,9 @@ public:
 			preview->Close();
 	}
 	void PreviewClosed() { preview = nullptr; }
+
+	void ShowLeveledListPreviewer();
+	void LeveledListPreviewerClosed() { llPreviewer = nullptr; }
 
 	void UpdatePreview();
 	void RebuildPreviewMeshes();
@@ -222,6 +233,7 @@ static const wxCmdLineEntryDesc g_cmdLineDesc[] = {{wxCMD_LINE_OPTION, "gbuild",
 												   wxCMD_LINE_DESC_END};
 
 #define DELAYLOAD_TIMER 299
+#define OUTFIT_FILTER_TIMER 300
 #define SLIDER_LO 1
 #define SLIDER_HI 2
 
@@ -307,8 +319,9 @@ public:
 	std::unordered_map<std::string, SliderCategoryUI*> sliderCategories;
 
 	wxTimer delayLoad;
+	wxTimer outfitFilterTimer;
 
-	wxChoice* outfitChoice = nullptr;
+	wxComboBox* outfitChoice = nullptr;
 	wxChoice* presetChoice = nullptr;
 	wxButton* btnSavePreset = nullptr;
 	wxSearchCtrl* search = nullptr;
@@ -351,6 +364,7 @@ public:
 	void SetPresetChanged(bool changed = true);
 
 	void PopulateOutfitList(const wxArrayString& items, const wxString& selectItem);
+	void SelectOutfit(const wxString& selectItem);
 	void PopulatePresetList(const wxArrayString& items, const wxString& selectItem);
 
 	void SetSliderPosition(const wxString& name, float newValue, short HiLo);
@@ -373,6 +387,7 @@ private:
 	void OnSliderReadoutChange(wxCommandEvent& event);
 	void OnSearchChange(wxCommandEvent& event);
 	void OnOutfitSearchChange(wxCommandEvent& event);
+	void OnOutfitFilterTimer(wxTimerEvent& event);
 
 	void OnSliderFilterChanged(wxCommandEvent&);
 	void OnPresetFilterChanged(wxCommandEvent&);
@@ -413,6 +428,7 @@ private:
 	void OnBatchBuildContext(wxMouseEvent& event);
 	void OnBatchBuildSelect(wxCommandEvent& event);
 	void OnOutfitStudio(wxCommandEvent& event);
+	void OnLeveledLists(wxCommandEvent& event);
 	void SettingsFillDataFiles(wxCheckListBox* dataFileList, wxString& dataDir, int targetGame);
 	void OnSettings(wxCommandEvent& event);
 	void OnChooseTargetGame(wxCommandEvent& event);

@@ -167,7 +167,7 @@ public:
 
 	void SetNotifyWindow(wxWindow* win);
 
-	void AddMeshFromNif(nifly::NifFile* nif, const std::string& shapeName);
+	void AddMeshFromNif(nifly::NifFile* nif, const std::string& shapeName, const std::string& displayName = "");
 
 	void RenameShape(const std::string& shapeName, const std::string& newShapeName) { gls.RenameMesh(shapeName, newShapeName); }
 
@@ -1372,6 +1372,7 @@ private:
 	void CheckCopyGeo(wxDialog& dlg);
 	void OnCopyGeo(wxCommandEvent& event);
 	void OnDupeShape(wxCommandEvent& event);
+	void OnModularizeShapes(wxCommandEvent& event);
 	void OnDeleteShape(wxCommandEvent& event);
 	void OnRefineMesh(wxCommandEvent& event);
 	void OnSetBoneSkin(wxCommandEvent& event);

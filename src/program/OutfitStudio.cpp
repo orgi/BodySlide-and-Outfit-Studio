@@ -18,8 +18,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "OutfitStudio.h"
 #include "../components/SliderGroup.h"
 #include "../components/SliderPresets.h"
-#include "../files/TriFile.h"
+#include "../files/ESPWriter.h"
 #include "../files/SFMorphFile.h"
+#include "../files/TriFile.h"
 #include "../ui/wxBrushSettingsPopup.h"
 #include "../utils/ConfigDialogUtil.h"
 #include "../utils/PlatformUtil.h"
@@ -28,7 +29,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "PresetSaveDialog.h"
 #include "ShapeProperties.h"
 #include "SliderDataImportDialog.h"
+#include <wx/dir.h>
+#include <wx/filename.h>
 
+#include <filesystem>
 #include <sstream>
 #include <wx/debugrpt.h>
 #include <wx/wfstream.h>
@@ -325,7 +329,8 @@ wxIMPLEMENT_APP(OutfitStudio);
 ConfigurationManager Config;
 ConfigurationManager OutfitStudioConfig;
 
-const std::array<wxString, 10> TargetGames = {"Fallout3", "FalloutNewVegas", "Skyrim", "Fallout4", "SkyrimSpecialEdition", "Fallout4VR", "SkyrimVR", "Fallout76", "Oblivion", "Starfield"};
+const std::array<wxString, 10> TargetGames
+	= {"Fallout3", "FalloutNewVegas", "Skyrim", "Fallout4", "SkyrimSpecialEdition", "Fallout4VR", "SkyrimVR", "Fallout76", "Oblivion", "Starfield"};
 const std::array<wxLanguage, 37> SupportedLangs = {wxLANGUAGE_ENGLISH,	  wxLANGUAGE_AFRIKAANS,		   wxLANGUAGE_ARABIC,  wxLANGUAGE_CATALAN,	  wxLANGUAGE_CZECH,
 												   wxLANGUAGE_DANISH,	  wxLANGUAGE_GERMAN,		   wxLANGUAGE_GREEK,   wxLANGUAGE_SPANISH,	  wxLANGUAGE_BASQUE,
 												   wxLANGUAGE_FINNISH,	  wxLANGUAGE_FRENCH,		   wxLANGUAGE_HINDI,   wxLANGUAGE_HUNGARIAN,  wxLANGUAGE_INDONESIAN,
@@ -361,7 +366,7 @@ bool OutfitStudio::OnInit() {
 	Config.LoadConfig(dataDir + "/Config.xml");
 	OutfitStudioConfig.LoadConfig(dataDir + "/OutfitStudio.xml", "OutfitStudioConfig");
 
-	Config.SetDefaultValue("AppDir", dataDir);
+	Config.SetDefaultValue("AppDir", "./");
 
 	logger.Initialize(Config.GetIntValue("LogLevel", -1), dataDir + "/Log_OS.txt");
 	wxLogMessage("Initializing Outfit Studio...");
@@ -928,8 +933,7 @@ void OutfitStudio::InitLanguage() {
 		}
 	}
 	else {
-		wxLogError("The system language '%d' is not supported by your system. Try installing support for this language.", lang);
-		wxMessageBox(wxString::Format(_("The system language '%d' is not supported by your system. Try installing support for this language."), lang));
+		wxLogError("The system language '%d' is not supported by your system. Falling back to English.", lang);
 
 		locale = new wxLocale(wxLANGUAGE_ENGLISH);
 		lang = wxLANGUAGE_ENGLISH;
@@ -1026,6 +1030,7 @@ OutfitStudioFrame::OutfitStudioFrame(const wxPoint& pos, const wxSize& size) {
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/Slider.xrc");
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/Skeleton.xrc");
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/Settings.xrc");
+	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/ModularizeDialog.xrc");
 
 	const std::array<int, 3> statusWidths = {-1, 400, 100};
 	statusBar = (wxStatusBar*)FindWindowByName("statusBar");
@@ -1085,6 +1090,10 @@ OutfitStudioFrame::OutfitStudioFrame(const wxPoint& pos, const wxSize& size) {
 	lightsTabButton = (wxStateButton*)FindWindowByName("lightsTabButton");
 	masksPane = dynamic_cast<wxCollapsiblePane*>(FindWindowByName("masksPane"));
 	posePane = dynamic_cast<wxCollapsiblePane*>(FindWindowByName("posePane"));
+
+	if (auto* btnMod = FindWindowByName("btnModularize")) {
+		btnMod->Bind(wxEVT_BUTTON, &OutfitStudioFrame::OnModularizeShapes, this);
+	}
 
 	if (meshTabButton) {
 		meshTabButton->SetCheck();
@@ -6919,6 +6928,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		lightsTabButton->SetCheck(false);
 
 		masksPane->Show();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Show();
 
 		SetNoSubMeshes();
 		SelectTool(glView->GetLastTool());
@@ -6927,6 +6938,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		currentTabButton = boneTabButton;
 
 		outfitShapes->Hide();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Hide();
 		colorSettings->Hide();
 		segmentTree->Hide();
 		partitionTree->Hide();
@@ -7010,6 +7023,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		currentTabButton = colorsTabButton;
 
 		outfitShapes->Hide();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Hide();
 		outfitBones->Hide();
 		segmentTree->Hide();
 		partitionTree->Hide();
@@ -7073,6 +7088,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		currentTabButton = segmentTabButton;
 
 		outfitShapes->Hide();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Hide();
 		outfitBones->Hide();
 		colorSettings->Hide();
 		partitionTree->Hide();
@@ -7150,6 +7167,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		currentTabButton = partitionTabButton;
 
 		outfitShapes->Hide();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Hide();
 		outfitBones->Hide();
 		colorSettings->Hide();
 		segmentTree->Hide();
@@ -7217,6 +7236,8 @@ void OutfitStudioFrame::OnTabButtonClick(wxCommandEvent& event) {
 		currentTabButton = lightsTabButton;
 
 		outfitShapes->Hide();
+		if (auto* btn = FindWindowByName("btnModularize"))
+			btn->Hide();
 		outfitBones->Hide();
 		colorSettings->Hide();
 		segmentTree->Hide();
@@ -7891,7 +7912,7 @@ void OutfitStudioFrame::OnSliderImportMorphsSF(wxCommandEvent& WXUNUSED(event)) 
 	}
 
 	morphFile.UpdateCachedMorphData();
-	
+
 	auto shape = activeItem->GetShape();
 
 	std::string shapeName = shape->name.get();
@@ -9670,6 +9691,1133 @@ void OutfitStudioFrame::OnSeparateVerts(wxCommandEvent& WXUNUSED(event)) {
 	ApplySliders();
 }
 
+void OutfitStudioFrame::OnModularizeShapes(wxCommandEvent& WXUNUSED(event)) {
+	wxLogMessage("OnModularizeShapes called.");
+	if (!project || !project->GetWorkNif()) {
+		wxMessageBox(_("No project or NIF loaded."), _("Error"), wxICON_ERROR);
+		return;
+	}
+	if (bEditSlider) {
+		wxMessageBox(_("You're currently editing slider data. Please exit slider edit mode."), _("Warning"));
+		return;
+	}
+
+	wxArrayTreeItemIds selections;
+	outfitShapes->GetSelections(selections);
+	if (selections.GetCount() == 0) {
+		wxMessageBox(_("No shapes selected! Please select one or more shapes in the Meshes tab to modularize."), _("Info"), wxICON_INFORMATION);
+		return;
+	}
+
+	wxDialog dlg;
+	if (!wxXmlResource::Get()->LoadDialog(&dlg, this, "dlgModularize")) {
+		wxLogError("Failed to load dlgModularize from XRC. Path: %s/res/xrc/ModularizeDialog.xrc", Config["AppDir"]);
+		wxMessageBox(_("Failed to load modularization dialog!"), _("Error"), wxICON_ERROR);
+		return;
+	}
+
+	// 1. Helper Definitions
+	struct ModularGroup {
+		std::string partName;
+		std::string nifName;
+		std::vector<std::string> shapes;
+		// Per-shape destination dismember partID. The shape's partitions whose
+		// partID is currently in originalClaimedSlots will be rewritten to this
+		// value during Phase 1; hidden shapes are excluded from this map and
+		// keep their original partIDs untouched.
+		std::map<std::string, uint32_t> shapeSlots;
+		// Shapes the user marked "Hidden" — neither rewritten in Phase 1 nor
+		// contributing to the new ARMA's BOD2 slot mask.
+		std::set<std::string> hiddenShapes;
+		// Bitmask (bit N = slot 30+N) built from the OR of every non-hidden
+		// shape's slot in this group. Written into the cloned ARMA/ARMO BOD2.
+		uint32_t slotMask;
+		// Actual shape order in the saved split NIF (block order from nifly::NifFile::GetShapes()).
+		// Used to remap MO2S/MO3S/MO4S/MO5S alternate-texture 3D indices on the cloned ARMA.
+		std::vector<std::string> shapeOrder;
+	};
+
+	struct ShapeCtrl {
+		std::string originalName;
+		// True for shapes that were NOT selected before invoking Modularize.
+		// These shapes share a single "remainder" part-suffix textbox instead
+		// of having their own per-shape suffix textbox.
+		bool wasUnselected;
+		wxCheckBox* hiddenCb;
+		wxTextCtrl* partText;	 // nullptr when wasUnselected (uses shared textbox)
+		wxStaticText* partLabel; // mirrors shared textbox; only set when wasUnselected
+		wxTextCtrl* slotText;
+		wxStaticText* bsPreview;
+		wxStaticText* gamePreview;
+		wxStaticText* nifPreview;
+	};
+
+	struct MatchingSet {
+		esp::ArmorAddonRecord arma;
+		std::vector<esp::ArmorRecord> armors;
+	};
+
+	auto sanitize = [](const std::string& s) {
+		std::string n = s;
+		std::replace(n.begin(), n.end(), ' ', '_');
+		n.erase(std::remove_if(n.begin(), n.end(), [](char c) { return c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'; }),
+				n.end());
+		return n;
+	};
+
+	auto norm = [](const std::string& p) {
+		std::string n = p;
+		std::replace(n.begin(), n.end(), '\\', '/');
+		while (n.find("//") != std::string::npos)
+			n.replace(n.find("//"), 2, "/");
+		std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+		if (n.size() > 7 && n.substr(0, 7) == "meshes/")
+			n = n.substr(7);
+		if (!n.empty() && n[0] == '/')
+			n = n.substr(1);
+		if (n.size() < 4 || n.substr(n.size() - 4) != ".nif")
+			n += ".nif";
+		return n;
+	};
+
+	// 1. Scan for master ESP and used slots
+	std::string gameDataPath = Config["GameDataPath"];
+	std::vector<std::string> espFiles;
+	if (!gameDataPath.empty() && std::filesystem::exists(gameDataPath)) {
+		for (const auto& entry : std::filesystem::directory_iterator(gameDataPath)) {
+			if (entry.is_regular_file()) {
+				std::string ext = entry.path().extension().string();
+				std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+				if (ext == ".esp" || ext == ".esm" || ext == ".esl")
+					espFiles.push_back(entry.path().string());
+			}
+		}
+	}
+
+	std::string masterEsp;
+	std::vector<MatchingSet> matchingSets;
+	std::map<int, std::string> usedSlots;
+
+	std::string t1 = norm(project->mGamePath.ToStdString() + "/" + project->mGameFile.ToStdString());
+	std::string t1_0 = t1.substr(0, t1.size() - 4) + "_0.nif", t1_1 = t1.substr(0, t1.size() - 4) + "_1.nif";
+	std::string t2 = norm(project->mBaseFile.ToStdString());
+
+	for (const auto& espPath : espFiles) {
+		std::filesystem::path p(espPath);
+		std::string espName = p.filename().string();
+		size_t modPos = espName.find("_modular.");
+		if (modPos != std::string::npos) {
+			std::string baseBase = espName.substr(0, modPos);
+			bool originalExists = false;
+			for (const auto& ext : {".esp", ".esm", ".esl"})
+				if (std::filesystem::exists(p.parent_path() / (baseBase + ext))) {
+					originalExists = true;
+					break;
+				}
+			if (originalExists)
+				continue;
+		}
+
+		esp::ESPReader reader;
+		try {
+			if (reader.Load(espPath, {"ARMO", "ARMA"})) {
+				auto addons = reader.GetArmorAddons();
+				auto armors = reader.GetArmors();
+				bool foundInThisEsp = false;
+				for (const auto& arma : addons) {
+					std::string mF = norm(arma.modelFemale), mM = norm(arma.modelMale);
+					if (mF == t1 || mM == t1 || mF == t1_0 || mM == t1_0 || mF == t1_1 || mM == t1_1 || mF == t2 || mM == t2) {
+						if (masterEsp.empty())
+							masterEsp = espName;
+						else if (masterEsp != espName)
+							continue;
+						MatchingSet ms;
+						ms.arma = arma;
+						for (const auto& armo : armors)
+							if (std::find(armo.armatureIds.begin(), armo.armatureIds.end(), arma.formId) != armo.armatureIds.end())
+								ms.armors.push_back(armo);
+						matchingSets.push_back(ms);
+						foundInThisEsp = true;
+					}
+				}
+				if (foundInThisEsp) {
+					wxLogMessage("Modularize: Found %zu matching ARMAs in %s.", matchingSets.size(), masterEsp);
+					for (const auto& armo : armors) {
+						std::string name = armo.fullName.empty() ? armo.editorId : armo.fullName;
+						for (int slot : armo.BodySlots()) {
+							if (usedSlots.find(slot) == usedSlots.end())
+								usedSlots[slot] = name;
+							else
+								usedSlots[slot] += ", " + name;
+						}
+					}
+					break;
+				}
+			}
+		}
+		catch (const std::exception& e) {
+			wxLogMessage("Modularize Error: Exception reading %s: %s", espName, e.what());
+		}
+	}
+
+	// Skyrim dismember partition IDs use two interchangeable ranges for the
+	// same biped slot: 30..61 (direct) and 130..161 (with the +100
+	// "skin-modifying" offset). BOD2/BODT only encodes 32 bits covering
+	// slots 30..61, so any 130..161 input must be folded back to 30..61 when
+	// building the slot mask. Anything outside both ranges is invalid for
+	// BOD2 and yields a 0 bit (caller logs a warning).
+	auto normalizeBipedSlot = [](uint32_t slot) -> int {
+		if (slot >= 30 && slot <= 61)
+			return static_cast<int>(slot);
+		if (slot >= 130 && slot <= 161)
+			return static_cast<int>(slot - 100);
+		return -1;
+	};
+
+	auto updateWarn = [&](wxTextCtrl* t, wxStaticText* w) {
+		std::string val = t->GetValue().ToStdString();
+		int slotNum = -1;
+		try {
+			slotNum = std::stoi(val);
+		}
+		catch (...) {
+		}
+		int normSlot = slotNum >= 0 ? normalizeBipedSlot(static_cast<uint32_t>(slotNum)) : -1;
+		if (normSlot < 0) {
+			w->SetLabel(_("Invalid slot (use 30-61 or 130-161)"));
+			w->SetForegroundColour(*wxRED);
+		}
+		else if (usedSlots.count(normSlot)) {
+			w->SetLabel(wxString::Format(_("In use by: %s"), wxString::FromUTF8(usedSlots[normSlot])));
+			w->SetForegroundColour(*wxYELLOW);
+		}
+		else
+			w->SetLabel("");
+	};
+
+	// Body slots originally claimed by the source ARMAs we are about to split.
+	// Only partitions whose partID is in this set are considered "worn-armor"
+	// partitions; other partitions (typically partID 32 used for collision/SMP
+	// physics shapes) are left untouched in Phase 1 and used to auto-detect
+	// shapes that were already hidden in the original outfit.
+	std::set<uint16_t> originalClaimedSlots;
+	for (const auto& ms : matchingSets) {
+		for (int bit = 0; bit < 32; ++bit) {
+			if (ms.arma.bodySlotFlags & (1u << bit))
+				originalClaimedSlots.insert(static_cast<uint16_t>(30 + bit));
+		}
+	}
+
+	// Collect each shape's current dismember partition IDs from the work NIF so
+	// we can both pre-fill per-shape slot textboxes and auto-tick the "hidden"
+	// checkbox for shapes whose partitions don't intersect originalClaimedSlots.
+	auto getShapePartIds = [&](const std::string& shapeName) {
+		std::vector<uint16_t> ids;
+		if (!project || !project->GetWorkNif())
+			return ids;
+		auto* sh = project->GetWorkNif()->FindBlockByName<nifly::NiShape>(shapeName);
+		if (!sh || !sh->HasSkinInstance())
+			return ids;
+		nifly::NiVector<nifly::BSDismemberSkinInstance::PartitionInfo> pi;
+		std::vector<int> tp;
+		if (project->GetWorkNif()->GetShapePartitions(sh, pi, tp))
+			for (const auto& p : pi)
+				ids.push_back(p.partID);
+		return ids;
+	};
+
+	auto isOriginallyHidden = [&](const std::vector<uint16_t>& partIds) {
+		if (partIds.empty())
+			return false;
+		for (uint16_t id : partIds) {
+			int norm = normalizeBipedSlot(id);
+			if (norm >= 0 && originalClaimedSlots.count(static_cast<uint16_t>(norm)) > 0)
+				return false;
+		}
+		return true;
+	};
+
+	wxStaticText* lblFolder = XRCCTRL(dlg, "lblFolder", wxStaticText);
+	std::string dataDir = project->mDataDir.ToStdString();
+	if (lblFolder) {
+		std::string slotsJoined;
+		for (uint16_t s : originalClaimedSlots) {
+			if (!slotsJoined.empty())
+				slotsJoined += ", ";
+			slotsJoined += std::to_string(s);
+		}
+		if (slotsJoined.empty())
+			slotsJoined = "(none detected)";
+		lblFolder->SetLabel(wxString::Format(_("Folder: ShapeData/%s/modular   |   Original ARMA slots: %s"), wxString::FromUTF8(dataDir), wxString::FromUTF8(slotsJoined)));
+	}
+
+	wxScrolledWindow* scroll = XRCCTRL(dlg, "scrollShapes", wxScrolledWindow);
+	// 8 columns: Shape Name | Hidden | Part Suffix | New Slot | BS Name | Game Name | Nif Name | Comment
+	wxFlexGridSizer* scrollGrid = new wxFlexGridSizer(0, 8, 2, 0);
+	scrollGrid->AddGrowableCol(0, 2);
+	scrollGrid->AddGrowableCol(1, 0);
+	scrollGrid->AddGrowableCol(2, 2);
+	scrollGrid->AddGrowableCol(3, 1);
+	scrollGrid->AddGrowableCol(4, 3);
+	scrollGrid->AddGrowableCol(5, 3);
+	scrollGrid->AddGrowableCol(6, 2);
+	scrollGrid->AddGrowableCol(7, 3);
+
+	{
+		auto addHeader = [&](const wxString& label) {
+			wxStaticText* h = new wxStaticText(scroll, wxID_ANY, label);
+			h->SetFont(h->GetFont().Bold());
+			scrollGrid->Add(h, 0, wxALL, 5);
+		};
+		addHeader(_("Shape Name"));
+		addHeader(_("Hidden"));
+		addHeader(_("Part Suffix"));
+		addHeader(_("BOD2 Slot (30-61)"));
+		addHeader(_("Name in BodySlide"));
+		addHeader(_("Name in Game"));
+		addHeader(_("Nif File Name"));
+		addHeader(_("Comment"));
+	}
+
+	std::vector<ShapeCtrl> activeCtrls;
+	wxTextCtrl* txtRemainingName = nullptr;
+	wxCheckBox* chkReplace = XRCCTRL(dlg, "chkReplace", wxCheckBox);
+	wxTextCtrl* txtReplace = XRCCTRL(dlg, "txtReplace", wxTextCtrl);
+
+	std::string gameBasePrefix = project->mOutfitName.ToStdString();
+	if (!matchingSets.empty() && !matchingSets[0].armors.empty()) {
+		gameBasePrefix = matchingSets[0].armors[0].fullName;
+		if (gameBasePrefix.empty())
+			gameBasePrefix = matchingSets[0].armors[0].editorId;
+	}
+
+	auto getFinalNames = [&](const std::string& original, const std::string& suffix, std::string& outBS, std::string& outGame, std::string& outNif) {
+		bool doR = chkReplace->GetValue();
+		std::string toR = txtReplace->GetValue().ToStdString();
+		auto applyReplace = [&](const std::string& b) {
+			std::string res = b;
+			if (doR && !toR.empty()) {
+				size_t pos = res.find(toR);
+				while (pos != std::string::npos) {
+					res.erase(pos, toR.length());
+					pos = res.find(toR, pos);
+				}
+				while (res.find("  ") != std::string::npos)
+					res.replace(res.find("  "), 2, " ");
+				if (!res.empty() && res[0] == ' ')
+					res.erase(0, 1);
+				if (!res.empty() && res.back() == ' ')
+					res.pop_back();
+			}
+			return res + (suffix.empty() ? "" : " " + suffix);
+		};
+		outBS = "[Modularizer] " + applyReplace(project->mOutfitName.ToStdString());
+		outGame = applyReplace(original);
+		outNif = sanitize(suffix.empty() ? project->mOutfitName.ToStdString() : suffix) + ".nif";
+	};
+
+	// For unselected shapes, the part suffix comes from the shared remainder
+	// textbox; for selected shapes it comes from their per-shape textbox. The
+	// preview lambda also keeps the per-row mirror label in sync so the grid
+	// visually reflects the shared value.
+	auto getCtrlSuffix = [&](const ShapeCtrl& ctrl) {
+		if (ctrl.partText)
+			return ctrl.partText->GetValue().ToStdString();
+		if (txtRemainingName)
+			return txtRemainingName->GetValue().ToStdString();
+		return std::string();
+	};
+
+	auto updatePreviews = [&]() {
+		for (auto& ctrl : activeCtrls) {
+			std::string suffix = getCtrlSuffix(ctrl);
+			if (ctrl.partLabel)
+				ctrl.partLabel->SetLabel(wxString::FromUTF8(suffix));
+			std::string bs, gm, nif;
+			getFinalNames(gameBasePrefix, suffix, bs, gm, nif);
+			ctrl.bsPreview->SetLabel(wxString::FromUTF8(bs));
+			ctrl.gamePreview->SetLabel(wxString::FromUTF8(gm));
+			ctrl.nifPreview->SetLabel(wxString::FromUTF8(nif));
+		}
+		dlg.Layout();
+	};
+
+	chkReplace->Bind(wxEVT_CHECKBOX, [=](wxCommandEvent&) { updatePreviews(); });
+	txtReplace->Bind(wxEVT_TEXT, [=](wxCommandEvent&) { updatePreviews(); });
+
+	std::vector<std::string> allShapesList = GetShapeList();
+	std::set<std::string> selectedSet;
+	for (size_t i = 0; i < selections.GetCount(); ++i) {
+		ShapeItemData* d = dynamic_cast<ShapeItemData*>(outfitShapes->GetItemData(selections[i]));
+		if (d && d->GetShape())
+			selectedSet.insert(d->GetShape()->name.get());
+	}
+	std::vector<std::string> unselectedShapes;
+	for (const auto& s : allShapesList)
+		if (selectedSet.find(s) == selectedSet.end())
+			unselectedShapes.push_back(s);
+
+	// Per-row helper: append the 4 trailing cells (BS, Game, Nif, Comment) and
+	// wire up live-warning/preview updates. Returns a bundle the caller can
+	// install into a ShapeCtrl record.
+	struct RowPreviewCells {
+		wxStaticText* bs;
+		wxStaticText* gm;
+		wxStaticText* nif;
+		wxStaticText* warn;
+	};
+	auto addPreviewCells = [&]() {
+		RowPreviewCells r;
+		r.bs = new wxStaticText(scroll, wxID_ANY, "");
+		scrollGrid->Add(r.bs, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		r.gm = new wxStaticText(scroll, wxID_ANY, "");
+		scrollGrid->Add(r.gm, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		r.nif = new wxStaticText(scroll, wxID_ANY, "");
+		scrollGrid->Add(r.nif, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		r.warn = new wxStaticText(scroll, wxID_ANY, "");
+		scrollGrid->Add(r.warn, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		return r;
+	};
+
+	// Row 1 — shared remainder configuration. Holds ONE part-suffix textbox
+	// that drives every previously-unselected shape's part suffix; per-row
+	// labels mirror this value (read-only) so the grid still shows it inline.
+	if (!unselectedShapes.empty()) {
+		scrollGrid->Add(new wxStaticText(scroll, wxID_ANY, _("[Remaining Shapes]")), 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		scrollGrid->Add(new wxStaticText(scroll, wxID_ANY, ""), 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		txtRemainingName = new wxTextCtrl(scroll, wxID_ANY, _("Base"));
+		scrollGrid->Add(txtRemainingName, 0, wxALL | wxEXPAND, 5);
+		scrollGrid->Add(new wxStaticText(scroll, wxID_ANY, ""), 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		// Trailing 4 preview/comment cells stay empty for the shared row.
+		for (int i = 0; i < 4; ++i)
+			scrollGrid->Add(new wxStaticText(scroll, wxID_ANY, ""), 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		txtRemainingName->Bind(wxEVT_TEXT, [=](wxCommandEvent&) { updatePreviews(); });
+	}
+
+	// One row per shape: every shape gets its own Hidden checkbox and Slot
+	// textbox. Selected shapes additionally get an editable Part Suffix
+	// textbox; unselected shapes show a static label that mirrors the shared
+	// remainder textbox above.
+	// Pre-fill each shape's slot textbox with the slot it currently occupies in
+	// the work NIF (the first partition partID that the source ARMA actually
+	// claimed, falling back to the first partID, else 32). This keeps the
+	// user's existing slot assignments visible and unchanged unless they
+	// explicitly edit them.
+	for (const auto& sName : allShapesList) {
+		bool selected = selectedSet.count(sName) > 0;
+		std::vector<uint16_t> partIds = getShapePartIds(sName);
+		bool hiddenDefault = isOriginallyHidden(partIds);
+		// Pre-fill the textbox with the BOD2-canonical slot number (30-61),
+		// folding any NIF +100 partID (130-161) back to the matching biped slot.
+		// Skyrim BOD2 only encodes slots 30-61; the +100 form is a NIF
+		// dismember convention, not a separate slot. Showing 31 (not 131) here
+		// matches what xEdit/CK display and prevents user confusion about why
+		// the saved ESP says slot 31.
+		uint32_t slotDefault = 0;
+		for (uint16_t id : partIds) {
+			int norm = normalizeBipedSlot(id);
+			if (norm >= 0 && originalClaimedSlots.count(static_cast<uint16_t>(norm)) > 0) {
+				slotDefault = static_cast<uint32_t>(norm);
+				break;
+			}
+		}
+		if (slotDefault == 0 && !partIds.empty()) {
+			int norm = normalizeBipedSlot(partIds.front());
+			slotDefault = norm >= 0 ? static_cast<uint32_t>(norm) : partIds.front();
+		}
+		if (slotDefault == 0)
+			slotDefault = 32;
+
+		scrollGrid->Add(new wxStaticText(scroll, wxID_ANY, wxString::FromUTF8(sName)), 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+
+		wxCheckBox* hiddenCb = new wxCheckBox(scroll, wxID_ANY, "");
+		hiddenCb->SetValue(hiddenDefault);
+		scrollGrid->Add(hiddenCb, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+
+		wxTextCtrl* partText = nullptr;
+		wxStaticText* partLabel = nullptr;
+		if (selected) {
+			partText = new wxTextCtrl(scroll, wxID_ANY, wxString::FromUTF8(sName));
+			scrollGrid->Add(partText, 0, wxALL | wxEXPAND, 5);
+		}
+		else {
+			partLabel = new wxStaticText(scroll, wxID_ANY, txtRemainingName ? txtRemainingName->GetValue() : wxString());
+			scrollGrid->Add(partLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+		}
+
+		wxTextCtrl* slotText = new wxTextCtrl(scroll, wxID_ANY, wxString::Format("%u", slotDefault));
+		scrollGrid->Add(slotText, 0, wxALL | wxEXPAND, 5);
+
+		RowPreviewCells row = addPreviewCells();
+		updateWarn(slotText, row.warn);
+		slotText->Bind(wxEVT_TEXT, [=, &dlg](wxCommandEvent&) {
+			updateWarn(slotText, row.warn);
+			dlg.Layout();
+		});
+		if (partText)
+			partText->Bind(wxEVT_TEXT, [=](wxCommandEvent&) { updatePreviews(); });
+
+		ShapeCtrl ctrl;
+		ctrl.originalName = sName;
+		ctrl.wasUnselected = !selected;
+		ctrl.hiddenCb = hiddenCb;
+		ctrl.partText = partText;
+		ctrl.partLabel = partLabel;
+		ctrl.slotText = slotText;
+		ctrl.bsPreview = row.bs;
+		ctrl.gamePreview = row.gm;
+		ctrl.nifPreview = row.nif;
+		activeCtrls.push_back(ctrl);
+	}
+
+	scroll->SetSizer(scrollGrid);
+	scroll->SetScrollRate(0, 20);
+	updatePreviews();
+	dlg.SetSize(dlg.FromDIP(wxSize(1700, 800)));
+	dlg.Layout();
+	scroll->FitInside();
+
+	if (dlg.ShowModal() != wxID_OK)
+		return;
+
+	// 4. Final Input Processing
+	std::string remainingPartNameFinal = txtRemainingName ? txtRemainingName->GetValue().ToStdString() : "";
+
+	std::map<std::string, ModularGroup> groupsMap;
+	for (auto& ctrl : activeCtrls) {
+		// Shape's effective part suffix (shared for unselected, per-shape otherwise).
+		std::string pN = ctrl.partText ? ctrl.partText->GetValue().ToStdString() : remainingPartNameFinal;
+		uint32_t shapeSlot = 0;
+		try {
+			shapeSlot = std::stoul(ctrl.slotText->GetValue().ToStdString());
+		}
+		catch (...) {
+			shapeSlot = 32;
+		}
+		bool hidden = ctrl.hiddenCb && ctrl.hiddenCb->GetValue();
+
+		auto it = groupsMap.find(pN);
+		if (it == groupsMap.end()) {
+			std::string bs, gm, nifName;
+			getFinalNames(gameBasePrefix, pN, bs, gm, nifName);
+			ModularGroup g;
+			g.partName = pN;
+			g.nifName = nifName;
+			g.slotMask = 0;
+			it = groupsMap.emplace(pN, g).first;
+		}
+		it->second.shapes.push_back(ctrl.originalName);
+		if (hidden) {
+			it->second.hiddenShapes.insert(ctrl.originalName);
+		}
+		else {
+			it->second.shapeSlots[ctrl.originalName] = shapeSlot;
+			int normSlot = normalizeBipedSlot(shapeSlot);
+			if (normSlot >= 30 && normSlot <= 61) {
+				it->second.slotMask |= (1u << (normSlot - 30));
+			}
+			else {
+				wxLogMessage("Modularize: WARNING shape '%s' slot %u is outside the BOD2-encodable ranges (30-61 / 130-161); not contributing to ARMA/ARMO body-slot mask.",
+							 ctrl.originalName.c_str(),
+							 shapeSlot);
+			}
+		}
+	}
+
+	std::vector<ModularGroup> activeGroups;
+	// Remainder group first so Phase 3 base-detection (g.partName == remainingPartNameFinal) works.
+	{
+		auto it = groupsMap.find(remainingPartNameFinal);
+		if (it != groupsMap.end()) {
+			activeGroups.push_back(it->second);
+			groupsMap.erase(it);
+		}
+	}
+	for (auto const& [name, g] : groupsMap)
+		activeGroups.push_back(g);
+
+	// Pre-compute each group's expected post-split shape order from the source
+	// WorkNif's block order. This is what nifly preserves when shapes are deleted
+	// (DeleteShape is order-stable for the surviving shapes), so we can use this
+	// ordering to remap MO2S/MO3S/MO4S/MO5S 3D indices in the cloned ESP records.
+	// Also capture the full original block order so the base/remainder group can
+	// shift orphan MO?S 3D indices to account for shapes removed by other splits.
+	std::vector<std::string> originalOrder;
+	if (project && project->GetWorkNif()) {
+		for (auto* s : project->GetWorkNif()->GetShapes())
+			originalOrder.push_back(s->name.get());
+		for (auto& g : activeGroups) {
+			g.shapeOrder.clear();
+			for (const std::string& nm : originalOrder) {
+				if (std::find(g.shapes.begin(), g.shapes.end(), nm) != g.shapes.end())
+					g.shapeOrder.push_back(nm);
+			}
+			std::string joined;
+			for (size_t i = 0; i < g.shapeOrder.size(); ++i) {
+				if (i)
+					joined += ", ";
+				joined += g.shapeOrder[i];
+			}
+			std::string slotsLog;
+			for (auto const& [nm, slot] : g.shapeSlots) {
+				if (!slotsLog.empty())
+					slotsLog += ", ";
+				slotsLog += nm + "=" + std::to_string(slot);
+			}
+			std::string hiddenLog;
+			for (auto const& nm : g.hiddenShapes) {
+				if (!hiddenLog.empty())
+					hiddenLog += ", ";
+				hiddenLog += nm;
+			}
+			wxLogMessage("Modularize: group '%s' (slotMask=%08X) shapeOrder=[%s] slots=[%s] hidden=[%s]", g.partName, g.slotMask, joined, slotsLog, hiddenLog);
+		}
+	}
+
+	// --- Phase 1: NIF Extraction ---
+	std::string projPath = GetProjectPath();
+	std::string modularPath = projPath + "/ShapeData/" + dataDir + "/modular";
+	try {
+		std::filesystem::create_directories(modularPath);
+	}
+	catch (const std::exception& e) {
+		wxLogMessage("Modularize Error: Failed to create modular path %s: %s", modularPath, e.what());
+		return;
+	}
+
+	// Union of body slots originally claimed by the source ARMAs we are splitting.
+	// (Already computed above before the dialog so it could feed the auto-detect
+	// for the per-shape "Hidden" checkbox; logged here so the build phase stays
+	// self-contained when reading the log.)
+	{
+		std::string joined;
+		for (uint16_t s : originalClaimedSlots) {
+			if (!joined.empty())
+				joined += ",";
+			joined += std::to_string(s);
+		}
+		wxLogMessage("Modularize: original ARMA claimed slots = [%s]", joined.c_str());
+	}
+
+	std::vector<std::string> curUiShapes = GetShapeList();
+	for (auto& g : activeGroups) {
+		nifly::NifFile nif(*project->GetWorkNif());
+		std::vector<nifly::NiShape*> toD;
+		for (auto* s : nif.GetShapes()) {
+			const std::string& sn = s->name.get();
+			bool inP = std::find(g.shapes.begin(), g.shapes.end(), sn) != g.shapes.end();
+			bool inU = std::find(curUiShapes.begin(), curUiShapes.end(), sn) != curUiShapes.end();
+			if (!inP && (inU || g.partName != remainingPartNameFinal)) {
+				toD.push_back(s);
+				continue;
+			}
+			if (!s->HasSkinInstance())
+				continue;
+			// Hidden shapes are kept in the split nif untouched: their partID is
+			// preserved so the engine still classifies them as collision/SMP/etc.
+			// and their slot is excluded from the new ARMA's BOD2 mask.
+			bool hidden = g.hiddenShapes.count(sn) > 0;
+			if (hidden) {
+				wxLogMessage("Modularize: shape '%s' kept hidden, partID untouched (group '%s')", sn.c_str(), g.partName.c_str());
+				continue;
+			}
+			auto slotIt = g.shapeSlots.find(sn);
+			if (slotIt == g.shapeSlots.end())
+				continue;
+			uint16_t shapeSlot = static_cast<uint16_t>(slotIt->second);
+			// Force this shape's dismember partID to match the user-chosen slot.
+			// The Skyrim engine only renders NIF shapes whose partID is in the
+			// owning ARMA's BOD2 slot list, so any mismatch makes the shape
+			// invisible in-game (and likewise hidden by the LL previewer's
+			// partition filter). The "Hidden" checkbox in the dialog already
+			// segregates collision/SMP shapes (which keep their partIDs and
+			// stay out of the new BOD2 mask), so for any non-hidden shape we
+			// rewrite EVERY partition to the user-chosen slot. This also
+			// covers the in-place fix-up case where the source mesh's partID
+			// wasn't in the original ARMA's BOD2 list to begin with (the
+			// exact misconfiguration the user is repairing).
+			// Plain NiSkinInstance is converted to BSDismemberSkinInstance via
+			// nifly's SetShapePartitions convertSkinInstance path when needed.
+			auto* si = nif.GetHeader().GetBlock<nifly::NiSkinInstance>(*s->SkinInstanceRef());
+			auto* ds = dynamic_cast<nifly::BSDismemberSkinInstance*>(si);
+			if (ds) {
+				std::string before, after;
+				int rewritten = 0;
+				for (auto& p : ds->partitions) {
+					if (!before.empty())
+						before += ",";
+					before += std::to_string(p.partID);
+					p.partID = shapeSlot;
+					++rewritten;
+					if (!after.empty())
+						after += ",";
+					after += std::to_string(p.partID);
+				}
+				wxLogMessage("Modularize: shape '%s' partID [%s] -> [%s] slot=%u (rewritten=%d, group '%s')",
+							 sn.c_str(),
+							 before.c_str(),
+							 after.c_str(),
+							 shapeSlot,
+							 rewritten,
+							 g.partName.c_str());
+			}
+			else if (si) {
+				nifly::NiVector<nifly::BSDismemberSkinInstance::PartitionInfo> partInfo;
+				std::vector<int> triParts;
+				if (nif.GetShapePartitions(s, partInfo, triParts)) {
+					for (auto& p : partInfo)
+						p.partID = shapeSlot;
+					if (partInfo.empty()) {
+						nifly::BSDismemberSkinInstance::PartitionInfo pi;
+						pi.partID = shapeSlot;
+						partInfo.push_back(pi);
+						triParts.assign(triParts.size(), 0);
+					}
+					nif.SetShapePartitions(s, partInfo, triParts, true);
+					wxLogMessage("Modularize: shape '%s' converted NiSkinInstance to BSDismember partID=%u (group '%s')", sn.c_str(), shapeSlot, g.partName.c_str());
+				}
+			}
+		}
+		for (auto* s : toD)
+			nif.DeleteShape(s);
+		nif.GetHeader().SetExportInfo("Exported using Outfit Studio Modularizer.");
+		if (nif.Save(modularPath + "/" + g.nifName) != 0)
+			wxLogMessage("Modularize Error: Failed to save NIF %s", g.nifName);
+	}
+
+	// --- Phase 2: XML Generation (.osp) ---
+	std::string ospPath = projPath + "/SliderSets/" + project->mFileName.BeforeLast('.').AfterLast('/').AfterLast('\\').ToStdString() + "_modular.osp";
+	SliderSetFile ospFile;
+	if (std::filesystem::exists(ospPath))
+		ospFile.Open(ospPath);
+	else
+		ospFile.New(ospPath);
+
+	auto getBSName = [&](const std::string& sfx) {
+		std::string bs, gm, nif;
+		getFinalNames(gameBasePrefix, sfx, bs, gm, nif);
+		return bs;
+	};
+
+	for (auto& g : activeGroups) {
+		SliderSet ss = project->activeSet;
+		ss.SetName(getBSName(g.partName));
+		std::string outN = g.nifName;
+		if (outN.size() > 4 && outN.substr(outN.size() - 4) == ".nif")
+			outN = outN.substr(0, outN.size() - 4);
+		ss.SetInputFile(g.nifName);
+		ss.SetOutputFile(outN);
+		ss.SetDataFolder(dataDir + "/modular");
+		ss.Clear();
+		std::set<std::string> filesToC;
+		for (const auto& sName : g.shapes)
+			ss.AddShapeTarget(sName, sName);
+		for (size_t i = 0; i < project->activeSet.size(); ++i) {
+			SliderData& srcS = project->activeSet[i];
+			bool affectsInc = false;
+			for (const auto& sName : g.shapes)
+				if (!srcS.TargetDataName(sName).empty()) {
+					affectsInc = true;
+					break;
+				}
+			if (affectsInc) {
+				ss.CopySlider(&srcS);
+				for (auto& df : srcS.dataFiles)
+					if (std::find(g.shapes.begin(), g.shapes.end(), df.targetName) != g.shapes.end()) {
+						std::string actF = df.fileName;
+						size_t pos = actF.find(".osd/");
+						if (pos != std::string::npos)
+							actF = actF.substr(0, pos + 4);
+						else {
+							pos = actF.find(".bsd/");
+							if (pos != std::string::npos)
+								actF = actF.substr(0, pos + 4);
+						}
+						filesToC.insert(actF);
+					}
+			}
+		}
+		ospFile.UpdateSet(ss);
+		std::filesystem::path srcDP = std::filesystem::path(projPath) / "ShapeData" / dataDir;
+		std::filesystem::path dstDP = std::filesystem::path(projPath) / "ShapeData" / dataDir / "modular";
+		for (const auto& fN : filesToC) {
+			std::filesystem::path srcF = srcDP / fN;
+			std::filesystem::path dstF = dstDP / fN;
+			if (std::filesystem::exists(srcF)) {
+				try {
+					std::filesystem::create_directories(dstF.parent_path());
+					std::filesystem::copy_file(srcF, dstF, std::filesystem::copy_options::overwrite_existing);
+				}
+				catch (const std::exception& e) {
+					wxLogMessage("Modularize Error: Failed to copy data file %s: %s", fN, e.what());
+				}
+			}
+		}
+	}
+	ospFile.Save();
+
+	// Dedicated SliderGroups file creation
+	std::filesystem::path groupsDir = std::filesystem::path(projPath) / "SliderGroups";
+	if (std::filesystem::exists(groupsDir) && std::filesystem::is_directory(groupsDir)) {
+		std::set<std::string> targetGroupNames;
+		for (const auto& entry : std::filesystem::directory_iterator(groupsDir)) {
+			if (entry.is_regular_file() && entry.path().extension() == ".xml") {
+				SliderSetGroupFile sgFile(entry.path().string());
+				std::vector<SliderSetGroup> grs;
+				sgFile.GetAllGroups(grs);
+				for (auto& gr : grs) {
+					std::vector<std::string> members;
+					gr.GetMembers(members);
+					for (const auto& m : members)
+						if (std::equal(m.begin(), m.end(), project->mOutfitName.ToStdString().begin(), project->mOutfitName.ToStdString().end(), [](char c1, char c2) {
+								return std::tolower(c1) == std::tolower(c2);
+							})) {
+							targetGroupNames.insert(gr.GetName());
+							break;
+						}
+				}
+			}
+		}
+
+		if (!targetGroupNames.empty()) {
+			std::string sgFileName = "[Modularized] " + project->mOutfitName.ToStdString() + ".xml";
+			SliderSetGroupFile newSgFile;
+			newSgFile.New((groupsDir / sgFileName).string());
+			for (const auto& gn : targetGroupNames) {
+				SliderSetGroup ng;
+				ng.SetName(gn);
+				std::vector<std::string> mems;
+				for (const auto& ag : activeGroups)
+					mems.push_back(getBSName(ag.partName));
+				ng.AddMembers(mems);
+				newSgFile.UpdateGroup(ng);
+			}
+			newSgFile.Save();
+		}
+	}
+
+	// --- Phase 3: Standalone ESP Generation ---
+	if (gameDataPath.empty()) {
+		wxLogMessage("Modularize: Game data path not set. Skipping ESP patch.");
+	}
+	else if (!matchingSets.empty()) {
+		wxLogMessage("Modularize: Phase 3 (ESP Patching) started.");
+		std::string patchName = masterEsp.substr(0, masterEsp.find_last_of('.')) + "_modular.esp";
+		std::string patchPath = gameDataPath + "/" + patchName;
+		esp::ESPWriter writer;
+		bool exists = std::filesystem::exists(patchPath);
+		if (exists) {
+			wxLogMessage("Modularize: Updating existing patch %s...", patchName);
+			writer.Load(patchPath);
+		}
+		else {
+			wxLogMessage("Modularize: Creating new patch %s...", patchName);
+			esp::ESPReader reader;
+			if (reader.Load(gameDataPath + "/" + masterEsp, {"TES4"})) {
+				for (const auto& m : reader.GetMasters())
+					writer.AddMaster(m);
+			}
+		}
+		writer.AddMaster(masterEsp);
+
+		auto getP = [&](const std::string& f) {
+			// Build the in-record mesh path. Skyrim ESP records expect MOD2/MOD3 paths
+			// using backslashes and WITHOUT the leading "meshes\" prefix (the engine
+			// prepends it automatically). Failing to strip that prefix causes the game
+			// to look up "meshes\meshes\..." and render nothing.
+			std::string p = project->mGamePath.ToStdString() + "\\" + f;
+			// Normalize slashes to backslashes (Skyrim path convention).
+			std::replace(p.begin(), p.end(), '/', '\\');
+			// Collapse duplicate backslashes that may arise from concatenation.
+			while (p.find("\\\\") != std::string::npos)
+				p.replace(p.find("\\\\"), 2, "\\");
+			// Case-insensitive strip of the leading "meshes\" prefix.
+			if (p.size() > 7) {
+				std::string head = p.substr(0, 7);
+				std::transform(head.begin(), head.end(), head.begin(), ::tolower);
+				if (head == "meshes\\")
+					p = p.substr(7);
+			}
+			if (!p.empty() && p[0] == '\\')
+				p = p.substr(1);
+			if (p.size() > 4 && p.substr(p.size() - 4) == ".nif")
+				p = p.substr(0, p.size() - 4) + "_1.nif";
+			wxLogMessage("Modularize: ARMA model path = '%s'", p);
+			return p;
+		};
+
+		wxLogMessage("Modularize: Loading clone source %s...", masterEsp);
+		esp::ESPReader cloneSource;
+		try {
+			cloneSource.Load(gameDataPath + "/" + masterEsp, {"ARMO", "ARMA"});
+		}
+		catch (const std::exception& e) {
+			wxLogMessage("Modularize Error: Exception loading clone source %s: %s", masterEsp, e.what());
+			return;
+		}
+
+		for (const auto& ms : matchingSets) {
+			const auto* srcArmaRec = cloneSource.GetRecordByFormId(ms.arma.formId);
+			if (!srcArmaRec)
+				continue;
+			for (auto const& g : activeGroups) {
+				uint32_t aFid = 0;
+				uint32_t slotMask = g.slotMask;
+				bool isBase = (g.partName == remainingPartNameFinal);
+				wxLogMessage("Modularize: ms='%s' (formId %08X) group='%s' slotMask=%08X isBase=%d",
+							 ms.arma.editorId.c_str(),
+							 ms.arma.formId,
+							 g.partName.c_str(),
+							 slotMask,
+							 isBase ? 1 : 0);
+				esp::Record newArma = esp::ESPWriter::CloneRecord(*srcArmaRec, isBase ? ms.arma.formId : 0);
+				// Build a name->new-3D-index map from this group's expected shape order
+				// (computed from WorkNif block order, intersected with the group's shape list).
+				// Decide each MO2S/MO3S/MO4S/MO5S entry's fate:
+				//   * Name is a shape in THIS group -> remap idx to new position.
+				//   * Name is a shape in a DIFFERENT group -> drop (it moved out).
+				//   * Name is unknown to all groups (orphan, e.g. user renamed the shape
+				//     in OS or the ESP referenced an obsolete name) -> keep ONLY on the
+				//     base/remainder group with original idx, so existing texture
+				//     overrides are not silently lost.
+				// Lookup is case-insensitive.
+				auto lc = [](std::string s) {
+					std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+					return s;
+				};
+				std::map<std::string, uint32_t> shapeIdx;
+				for (uint32_t i = 0; i < g.shapeOrder.size(); ++i)
+					shapeIdx[lc(g.shapeOrder[i])] = i;
+				std::set<std::string> otherGroupShapes;
+				for (auto const& og : activeGroups) {
+					if (&og == &g)
+						continue;
+					for (auto const& nm : og.shapes)
+						otherGroupShapes.insert(lc(nm));
+				}
+				// For the base group, build oldIdx->newIdx map for orphan entries:
+				// shapes that belong to other groups are removed from the base nif,
+				// so surviving original-block-order shapes shift down accordingly.
+				std::vector<int32_t> baseIdxShift; // -1 = removed
+				if (isBase) {
+					baseIdxShift.resize(originalOrder.size(), -1);
+					uint32_t newPos = 0;
+					for (size_t i = 0; i < originalOrder.size(); ++i) {
+						if (otherGroupShapes.count(lc(originalOrder[i])) > 0)
+							baseIdxShift[i] = -1;
+						else
+							baseIdxShift[i] = static_cast<int32_t>(newPos++);
+					}
+				}
+				auto remapAltTex = [&](esp::Subrecord& sr) {
+					if (sr.data.size() < 4)
+						return;
+					const uint8_t* in = sr.data.data();
+					size_t off = 4;
+					uint32_t count = 0;
+					memcpy(&count, in, 4);
+					std::vector<uint8_t> out;
+					out.resize(4, 0);
+					uint32_t newCount = 0;
+					for (uint32_t i = 0; i < count; ++i) {
+						if (off + 4 > sr.data.size())
+							break;
+						uint32_t nameLen = 0;
+						memcpy(&nameLen, in + off, 4);
+						if (nameLen > 1024 || off + 4 + nameLen + 8 > sr.data.size())
+							break;
+						std::string name(reinterpret_cast<const char*>(in + off + 4), nameLen);
+						while (!name.empty() && name.back() == '\0')
+							name.pop_back();
+						uint32_t txstFid = 0, idx3d = 0;
+						memcpy(&txstFid, in + off + 4 + nameLen, 4);
+						memcpy(&idx3d, in + off + 4 + nameLen + 4, 4);
+
+						auto it = shapeIdx.find(lc(name));
+						bool inThisGroup = (it != shapeIdx.end());
+						bool inOtherGroup = otherGroupShapes.count(lc(name)) > 0;
+						bool keep = false;
+						uint32_t newIdx = idx3d;
+						const char* reason = "drop";
+						if (inThisGroup) {
+							keep = true;
+							newIdx = it->second;
+							reason = "remap";
+						}
+						else if (inOtherGroup) {
+							keep = false;
+							reason = "drop (in other group)";
+						}
+						else if (isBase) {
+							// Orphan kept on base: shift original idx to compensate
+							// for shapes other groups removed from the base nif. Also
+							// translate the entry's shape name to the project's current
+							// name for the same physical shape (block index is preserved
+							// by nifly across renames), so name-based lookups (e.g. the
+							// LL previewer and OS UI) match the post-rename shapes.
+							if (idx3d < baseIdxShift.size() && baseIdxShift[idx3d] >= 0) {
+								keep = true;
+								newIdx = static_cast<uint32_t>(baseIdxShift[idx3d]);
+								if (idx3d < originalOrder.size())
+									name = originalOrder[idx3d];
+								reason = "keep-orphan-on-base (renamed)";
+							}
+							else {
+								keep = false;
+								reason = "drop (orphan idx out of range or removed)";
+							}
+						}
+						else {
+							reason = "drop (orphan, not base)";
+						}
+
+						if (keep) {
+							uint32_t newNameLen = static_cast<uint32_t>(name.size());
+							size_t base = out.size();
+							out.resize(base + 4 + newNameLen + 8);
+							memcpy(out.data() + base, &newNameLen, 4);
+							memcpy(out.data() + base + 4, name.data(), newNameLen);
+							memcpy(out.data() + base + 4 + newNameLen, &txstFid, 4);
+							memcpy(out.data() + base + 4 + newNameLen + 4, &newIdx, 4);
+							++newCount;
+							wxLogMessage("Modularize: %s %s shape '%s' idx %u -> %u (txst %08X) on '%s'",
+										 sr.type.c_str(),
+										 reason,
+										 name.c_str(),
+										 idx3d,
+										 newIdx,
+										 txstFid,
+										 g.partName.c_str());
+						}
+						else {
+							wxLogMessage("Modularize: %s %s shape '%s' (split nif %s)", sr.type.c_str(), reason, name.c_str(), g.nifName.c_str());
+						}
+						off += 4 + nameLen + 8;
+					}
+					memcpy(out.data(), &newCount, 4);
+					sr.data = std::move(out);
+				};
+				bool armaBodWritten = false;
+				for (auto& sr : newArma.subrecords) {
+					if (sr.type == "EDID") {
+						std::string s = sanitize(ms.arma.editorId + "_" + g.partName);
+						sr.data.assign(s.begin(), s.end());
+						sr.data.push_back('\0');
+					}
+					else if (sr.type == "MOD2" || sr.type == "MOD3") {
+						std::string p = getP(g.nifName);
+						sr.data.assign(p.begin(), p.end());
+						sr.data.push_back('\0');
+					}
+					else if (sr.type == "BOD2" || sr.type == "BODT") {
+						if (sr.data.size() >= 4) {
+							memcpy(sr.data.data(), &slotMask, 4);
+							armaBodWritten = true;
+							wxLogMessage("Modularize: ARMA %s wrote slotMask=%08X to %s (size=%zu)", ms.arma.editorId.c_str(), slotMask, sr.type.c_str(), sr.data.size());
+						}
+						else {
+							wxLogMessage("Modularize: ARMA %s has %s with size %zu < 4, cannot write slot mask", ms.arma.editorId.c_str(), sr.type.c_str(), sr.data.size());
+						}
+					}
+					else if (sr.type == "MO2S" || sr.type == "MO3S" || sr.type == "MO4S" || sr.type == "MO5S") {
+						remapAltTex(sr);
+					}
+				}
+				if (!armaBodWritten) {
+					wxLogMessage("Modularize: ARMA %s has NO BOD2/BODT subrecord; injecting BOD2 with slotMask=%08X", ms.arma.editorId.c_str(), slotMask);
+					esp::Subrecord bod2;
+					bod2.type = "BOD2";
+					bod2.data.resize(4);
+					memcpy(bod2.data.data(), &slotMask, 4);
+					newArma.subrecords.push_back(std::move(bod2));
+				}
+				// Drop alternate-texture subrecords that ended up empty after remap so the
+				// engine doesn't see a zero-count placeholder.
+				newArma.subrecords.erase(std::remove_if(newArma.subrecords.begin(),
+														newArma.subrecords.end(),
+														[](const esp::Subrecord& sr) {
+															if (sr.type != "MO2S" && sr.type != "MO3S" && sr.type != "MO4S" && sr.type != "MO5S")
+																return false;
+															if (sr.data.size() < 4)
+																return true;
+															uint32_t c = 0;
+															memcpy(&c, sr.data.data(), 4);
+															return c == 0;
+														}),
+										 newArma.subrecords.end());
+				aFid = writer.AddRecord(newArma);
+				for (const auto& armo : ms.armors) {
+					const auto* srcArmoRec = cloneSource.GetRecordByFormId(armo.formId);
+					if (!srcArmoRec)
+						continue;
+					esp::Record newArmo = esp::ESPWriter::CloneRecord(*srcArmoRec, isBase ? armo.formId : 0);
+					bool armoBodWritten = false;
+					for (auto& sr : newArmo.subrecords) {
+						if (sr.type == "EDID") {
+							std::string s = sanitize(armo.editorId + "_" + g.partName);
+							sr.data.assign(s.begin(), s.end());
+							sr.data.push_back('\0');
+						}
+						else if (sr.type == "FULL") {
+							bool doRFinal = chkReplace->GetValue();
+							std::string toRFinal = txtReplace->GetValue().ToStdString();
+							std::string res = armo.fullName;
+							if (doRFinal && !toRFinal.empty()) {
+								size_t pos = res.find(toRFinal);
+								while (pos != std::string::npos) {
+									res.erase(pos, toRFinal.length());
+									pos = res.find(toRFinal, pos);
+								}
+								while (res.find("  ") != std::string::npos)
+									res.replace(res.find("  "), 2, " ");
+								if (!res.empty() && res[0] == ' ')
+									res.erase(0, 1);
+								if (!res.empty() && res.back() == ' ')
+									res.pop_back();
+							}
+							std::string s = res + (g.partName.empty() ? "" : " " + g.partName);
+							sr.data.assign(s.begin(), s.end());
+							sr.data.push_back('\0');
+						}
+						else if (sr.type == "MODL") {
+							if (sr.data.size() >= 4)
+								sr.data.assign((uint8_t*)&aFid, (uint8_t*)&aFid + 4);
+						}
+						else if (sr.type == "BOD2" || sr.type == "BODT") {
+							if (sr.data.size() >= 4) {
+								memcpy(sr.data.data(), &slotMask, 4);
+								armoBodWritten = true;
+								wxLogMessage("Modularize: ARMO %s wrote slotMask=%08X to %s (size=%zu)", armo.editorId.c_str(), slotMask, sr.type.c_str(), sr.data.size());
+							}
+							else {
+								wxLogMessage("Modularize: ARMO %s has %s with size %zu < 4, cannot write slot mask", armo.editorId.c_str(), sr.type.c_str(), sr.data.size());
+							}
+						}
+					}
+					if (!armoBodWritten) {
+						wxLogMessage("Modularize: ARMO %s has NO BOD2/BODT subrecord; injecting BOD2 with slotMask=%08X", armo.editorId.c_str(), slotMask);
+						esp::Subrecord bod2;
+						bod2.type = "BOD2";
+						// ARMO BOD2 is 8 bytes: 4 bytes body part flags + 4 bytes armor type.
+						// Armor type defaults to 0 (Light) when we have to fabricate the subrecord;
+						// the source clone was missing BOD2 entirely (e.g. ITPO override) so there
+						// is no prior armor type value to preserve.
+						bod2.data.resize(8, 0);
+						memcpy(bod2.data.data(), &slotMask, 4);
+						newArmo.subrecords.push_back(std::move(bod2));
+					}
+					writer.AddRecord(newArmo);
+				}
+			}
+		}
+		if (writer.Save(patchPath)) {
+			wxLogMessage("Modularize: Successfully saved patch %s.", patchName);
+			wxMessageBox(wxString::Format(_("Modularization complete!\n%s: %s"), exists ? _("Updated patch") : _("Created patch"), patchName));
+		}
+	}
+	else
+		wxLogMessage("Modularize: No master ESP found to patch.");
+}
 void OutfitStudioFrame::CheckCopyGeo(wxDialog& dlg) {
 	wxStaticText* errors = XRCCTRL(dlg, "copyGeometryErrors", wxStaticText);
 	wxChoice* sourceChoice = XRCCTRL(dlg, "sourceChoice", wxChoice);
@@ -10517,7 +11665,6 @@ int OutfitStudioFrame::CopyBoneWeightForShapes(std::vector<NiShape*> shapes, boo
 	StartProgress(_("Copying bone weights..."));
 
 	if (ShowWeightCopy(options, silent)) {
-
 		UndoStateProject* usp = glView->GetUndoHistory()->PushState();
 		usp->undoType = UndoType::Weight;
 
@@ -10819,12 +11966,18 @@ void OutfitStudioFrame::OnCopySegPart(wxCommandEvent& WXUNUSED(event)) {
 		if (auto shape = s->GetShape(); !project->IsBaseShape(shape))
 			selectedShapes.push_back(s->GetShape());
 		else
-			wxMessageBox(_("Sorry, you can't copy partitions/segments from the reference shape to itself. Skipping this shape."), _("Can't copy segments/partitions"), wxICON_WARNING);
+			wxMessageBox(_("Sorry, you can't copy partitions/segments from the reference shape to itself. Skipping this shape."),
+						 _("Can't copy segments/partitions"),
+						 wxICON_WARNING);
 	}
 	if (selectedShapes.empty())
 		return;
 
-	if (wxMessageBox(_("Triangles will be assigned to the partition/segment of the nearest triangle in the reference.  Existing partitions/segments are cleared.  This action can't be undone."), _("Copy Partitions/Segments"), wxOK | wxCANCEL | wxICON_INFORMATION | wxOK_DEFAULT) != wxOK)
+	if (wxMessageBox(_("Triangles will be assigned to the partition/segment of the nearest triangle in the reference.  Existing partitions/segments are cleared.  This action "
+					   "can't be undone."),
+					 _("Copy Partitions/Segments"),
+					 wxOK | wxCANCEL | wxICON_INFORMATION | wxOK_DEFAULT)
+		!= wxOK)
 		return;
 
 	CopySegPartForShapes(selectedShapes);
@@ -10844,7 +11997,8 @@ int OutfitStudioFrame::CopySegPartForShapes(std::vector<NiShape*> shapes, bool s
 
 		int failcount = project->CopySegPart(shape);
 		if (failcount && !silent)
-			wxMessageBox(wxString::Format(_("The partitions/segments could not be copied for '%s' because %d triangles could not be matched."), shape->name.get(), failcount), _("Error"));
+			wxMessageBox(wxString::Format(_("The partitions/segments could not be copied for '%s' because %d triangles could not be matched."), shape->name.get(), failcount),
+						 _("Error"));
 		if (failcount)
 			++failshapes;
 
@@ -10868,7 +12022,8 @@ int OutfitStudioFrame::CopySegPartForShapes(std::vector<NiShape*> shapes, bool s
 	return failshapes;
 }
 
-bool OutfitStudioFrame::ShowVertexAsym(Mesh* m, const SymmetricVertices& symverts, const VertexAsymmetries& asyms, VertexAsymmetryTasks& tasks, const std::vector<bool>& selVerts, bool trize) {
+bool OutfitStudioFrame::ShowVertexAsym(
+	Mesh* m, const SymmetricVertices& symverts, const VertexAsymmetries& asyms, VertexAsymmetryTasks& tasks, const std::vector<bool>& selVerts, bool trize) {
 	// This dialog has two versions, one for OnMaskSymVert and one for
 	// OnSymVert.  trize tells us which version to do.
 
@@ -10979,10 +12134,10 @@ bool OutfitStudioFrame::ShowVertexAsym(Mesh* m, const SymmetricVertices& symvert
 	for (int sai = 0; sai < nSliders; ++sai) {
 		const auto& sa = asyms.sliders[sai];
 		wxCheckBox* cb = new wxCheckBox(slidersPane, wxID_ANY, sa.sliderName);
-		slidersSz->Add(cb, 0, wxLEFT|wxRIGHT, 5);
+		slidersSz->Add(cb, 0, wxLEFT | wxRIGHT, 5);
 		cbSliders[sai] = cb;
-		slidersSz->Add(new wxStaticText(slidersPane, wxID_ANY, wxString() << stats.sliderAvgs[sai]), 0, wxRIGHT|wxALIGN_RIGHT, 20);
-		slidersSz->Add(new wxStaticText(slidersPane, wxID_ANY, wxString() << stats.sliderCounts[sai]), 0, wxLEFT|wxRIGHT|wxALIGN_RIGHT, 5);
+		slidersSz->Add(new wxStaticText(slidersPane, wxID_ANY, wxString() << stats.sliderAvgs[sai]), 0, wxRIGHT | wxALIGN_RIGHT, 20);
+		slidersSz->Add(new wxStaticText(slidersPane, wxID_ANY, wxString() << stats.sliderCounts[sai]), 0, wxLEFT | wxRIGHT | wxALIGN_RIGHT, 5);
 		cb->Bind(wxEVT_CHECKBOX, [&, sai](wxCommandEvent& e) {
 			tasks.doSliders[sai] = e.IsChecked();
 			UpdateChecks();
@@ -11005,10 +12160,10 @@ bool OutfitStudioFrame::ShowVertexAsym(Mesh* m, const SymmetricVertices& symvert
 			continue;
 
 		wxCheckBox* cb = new wxCheckBox(bonesPane, wxID_ANY, ba.boneName);
-		bonesSz->Add(cb, 0, wxLEFT|wxRIGHT, 5);
+		bonesSz->Add(cb, 0, wxLEFT | wxRIGHT, 5);
 		cbBones.push_back(cb);
-		bonesSz->Add(new wxStaticText(bonesPane, wxID_ANY, wxString() << stats.boneAvgs[bai]), 0, wxRIGHT|wxALIGN_RIGHT, 20);
-		bonesSz->Add(new wxStaticText(bonesPane, wxID_ANY, wxString() << stats.boneCounts[bai]), 0, wxLEFT|wxRIGHT|wxALIGN_RIGHT, 5);
+		bonesSz->Add(new wxStaticText(bonesPane, wxID_ANY, wxString() << stats.boneAvgs[bai]), 0, wxRIGHT | wxALIGN_RIGHT, 20);
+		bonesSz->Add(new wxStaticText(bonesPane, wxID_ANY, wxString() << stats.boneCounts[bai]), 0, wxLEFT | wxRIGHT | wxALIGN_RIGHT, 5);
 		cb->Bind(wxEVT_CHECKBOX, [&, bai](wxCommandEvent& e) {
 			tasks.doBones[bai] = e.IsChecked();
 			UpdateChecks();
@@ -11596,9 +12751,7 @@ void OutfitStudioFrame::OnPoseValChanged(int cind, float val) {
 }
 
 void OutfitStudioFrame::OnAnyPoseSlider(wxScrollEvent& e, wxTextCtrl* t, int cind) {
-	float val = (cind == 6) ?
-		std::exp(e.GetPosition() * 0.002f * std::log(2)) :
-		e.GetPosition() * 0.01f;
+	float val = (cind == 6) ? std::exp(e.GetPosition() * 0.002f * std::log(2)) : e.GetPosition() * 0.01f;
 	t->ChangeValue(wxString() << val);
 	OnPoseValChanged(cind, val);
 }
@@ -12001,14 +13154,14 @@ void wxGLPanel::SetNotifyWindow(wxWindow* win) {
 	os = dynamic_cast<OutfitStudioFrame*>(win);
 }
 
-void wxGLPanel::AddMeshFromNif(NifFile* nif, const std::string& shapeName) {
+void wxGLPanel::AddMeshFromNif(NifFile* nif, const std::string& shapeName, const std::string& displayName) {
 	std::vector<std::string> shapeList = nif->GetShapeNames();
 
 	for (size_t i = 0; i < shapeList.size(); i++) {
 		if (!shapeName.empty() && shapeList[i] != shapeName)
 			continue;
 
-		Mesh* m = gls.AddMeshFromNif(nif, shapeList[i]);
+		Mesh* m = gls.AddMeshFromNif(nif, shapeList[i], displayName);
 		if (!m)
 			continue;
 
@@ -13285,7 +14438,7 @@ void wxGLPanel::MaskLess() {
 		for (int i = 0; i < m->nVerts; ++i) {
 			if (m->mask[i] > 0.0f)
 				continue;
-			m->DoForEachWeldedVertex(i, [&](int wvi){
+			m->DoForEachWeldedVertex(i, [&](int wvi) {
 				if (m->mask[wvi] != 0.0f) {
 					uss.pointStartState[wvi].x = m->mask[wvi];
 					uss.pointEndState[wvi].x = 0.0f;
@@ -13334,7 +14487,7 @@ void wxGLPanel::MaskMore() {
 		for (int i = 0; i < m->nVerts; ++i) {
 			if (m->mask[i] == 0.0f)
 				continue;
-			m->DoForEachWeldedVertex(i, [&](int wvi){
+			m->DoForEachWeldedVertex(i, [&](int wvi) {
 				if (m->mask[wvi] != 1.0f) {
 					uss.pointStartState[wvi].x = m->mask[wvi];
 					uss.pointEndState[wvi].x = 1.0f;
@@ -14286,7 +15439,13 @@ void wxGLPanel::OnMouseMove(wxMouseEvent& event) {
 					os->statusBar->SetStatusText(wxString::Format("Vertex: %d, Mask: %g", hitResult.hoverPoint, hitResult.hoverMask), 1);
 				else if (activeTool == ToolID::WeightBrush) {
 					Vector3 hoverCoordNif = Mesh::TransformPosMeshToNif(hitResult.hoverMeshCoord);
-					os->statusBar->SetStatusText(wxString::Format("Vertex: %d, Weight: %g, X: %.5f Y: %.5f Z: %.5f", hitResult.hoverPoint, hitResult.hoverWeight, hoverCoordNif.x, hoverCoordNif.y, hoverCoordNif.z), 1);
+					os->statusBar->SetStatusText(wxString::Format("Vertex: %d, Weight: %g, X: %.5f Y: %.5f Z: %.5f",
+																  hitResult.hoverPoint,
+																  hitResult.hoverWeight,
+																  hoverCoordNif.x,
+																  hoverCoordNif.y,
+																  hoverCoordNif.z),
+												 1);
 				}
 				else if (activeTool == ToolID::ColorBrush || activeTool == ToolID::AlphaBrush)
 					os->statusBar->SetStatusText(wxString::Format("Vertex: %d, Color: %g, %g, %g, Alpha: %g",

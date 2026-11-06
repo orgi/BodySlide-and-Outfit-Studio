@@ -17,6 +17,9 @@ See the included LICENSE file
 #include <ppl.h>
 #else
 #undef _PPL_H
+#include <future>
+#include <mutex>
+#include <vector>
 #endif
 
 using namespace nifly;
@@ -50,19 +53,24 @@ bool OSDataFile::Read(const std::string& fileName) {
 
 	uint32_t dataCount = 0;
 	file.read((char*)&dataCount, 4);
-	dataDiffs.reserve(dataCount);
+	if (file.fail() || dataCount > 10000)
+		return false;
 
 	uint8_t nameLength = 0;
 	std::string dataName;
 	uint16_t diffSize = 0;
 	for (uint32_t i = 0; i < dataCount; ++i) {
 		file.read((char*)&nameLength, 1);
+		if (file.fail() || file.eof())
+			break;
+
 		dataName.resize(nameLength, ' ');
 		file.read((char*)&dataName.front(), nameLength);
 
 		TargetDataDiffs diffs;
 		file.read((char*)&diffSize, 2);
-		diffs.reserve(diffSize);
+		if (file.fail() || file.eof() || diffSize > 1000000)
+			break;
 
 		std::vector<DiffStruct> diffData(diffSize);
 		file.read((char*)diffData.data(), diffSize * sizeof(DiffStruct));
@@ -190,25 +198,33 @@ bool DiffDataSets::LoadData(const std::map<std::string, std::map<std::string, st
 
 		loaded[osd.first] = std::move(osdFile);
 	});
-#endif
+
 	for (auto& osd : osdNames) {
-#ifdef _PPL_H
 		auto kvp = loaded.find(osd.first);
 		if (kvp == loaded.end())
 			continue;
 
 		auto& osdFile = kvp->second;
-#else
-		auto osdFile = std::make_unique<OSDataFile>();
-		if (!osdFile->Read(osd.first))
-			continue;
-#endif
 		for (auto& dataNames : osd.second) {
 			auto diff = osdFile->GetDataDiff(dataNames.first);
 			if (diff)
 				MoveToSet(dataNames.first, dataNames.second, *diff);
 		}
 	}
+#else
+	// Sequential OSD file loading to avoid thread explosion in already parallel build loops
+	for (auto& osd : osdNames) {
+		auto osdFile = std::make_unique<OSDataFile>();
+		if (!osdFile->Read(osd.first))
+			continue;
+
+		for (auto& dataNames : osd.second) {
+			auto diff = osdFile->GetDataDiff(dataNames.first);
+			if (diff)
+				MoveToSet(dataNames.first, dataNames.second, *diff);
+		}
+	}
+#endif
 	return true;
 }
 

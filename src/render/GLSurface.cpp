@@ -770,7 +770,6 @@ void GLSurface::RenderFullScreenQuad(GLMaterial* renderShader, unsigned int w, u
 	// bind the dummy array and send three fake positions to the shader.
 	glBindVertexArray(m_vertexArrayObject);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
-	glFlush();
 
 	shader.End();
 
@@ -838,6 +837,9 @@ void GLSurface::RenderOneFrame() {
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 	UpdateProjection();
+
+	if (preRenderMeshes)
+		preRenderMeshes(matProjection, matView);
 
 	// Render regular meshes
 	for (auto& m : meshes) {
@@ -924,6 +926,9 @@ void GLSurface::RenderMesh(Mesh* m) {
 	shader.SetCubemapEnabled(m->cubemap);
 	shader.SetEnvMaskEnabled(false);
 	shader.SetProperties(m->prop);
+
+	if (setupMeshShader)
+		setupMeshShader(m, shader);
 
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 	glEnable(GL_DEPTH_TEST);
@@ -1223,12 +1228,12 @@ void GLSurface::UpdateShaders(Mesh* m) {
 	}
 }
 
-Mesh* GLSurface::ReloadMeshFromNif(NifFile* nif, std::string shapeName) {
-	DeleteMesh(shapeName);
-	return AddMeshFromNif(nif, shapeName);
+Mesh* GLSurface::ReloadMeshFromNif(NifFile* nif, const std::string& shapeName, const std::string& displayName, bool postProcess) {
+	DeleteMesh(displayName.empty() ? shapeName : displayName);
+	return AddMeshFromNif(nif, shapeName, displayName, nullptr, postProcess);
 }
 
-Mesh* GLSurface::AddMeshFromNif(NifFile* nif, const std::string& shapeName, Vector3* color) {
+Mesh* GLSurface::AddMeshFromNif(NifFile* nif, const std::string& shapeName, const std::string& displayName, Vector3* color, bool postProcess) {
 	auto shape = nif->FindBlockByName<NiShape>(shapeName);
 	if (!shape)
 		return nullptr;
@@ -1365,7 +1370,7 @@ Mesh* GLSurface::AddMeshFromNif(NifFile* nif, const std::string& shapeName, Vect
 	if (m->nTris > 0)
 		m->tris = std::make_unique<Triangle[]>(m->nTris);
 
-	m->shapeName = shapeName;
+	m->shapeName = displayName.empty() ? shapeName : displayName;
 
 	// Load verts. NIF verts are scaled up by approx. 10 and rotated on the x axis (Z up, Y forward).
 	// Scale down by 10 and rotate on x axis by flipping y and z components. To face the camera, this also mirrors
@@ -1417,7 +1422,9 @@ Mesh* GLSurface::AddMeshFromNif(NifFile* nif, const std::string& shapeName, Vect
 	}
 
 	m->CalcTangentSpace();
-	m->CreateBVH();
+
+	if (postProcess)
+		m->CreateBVH();
 
 	if (color)
 		m->color = (*color);

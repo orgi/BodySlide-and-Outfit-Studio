@@ -7,8 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 find_package(wxWidgets REQUIRED gl core base net xrc adv qa html propgrid)
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
+include(src/fsmp/fsmp.cmake)
+include(src/cbpc/cbpc.cmake)
 set(fbxsdk_dir ../fbxsdk)
-find_library(fbxsdk fbxsdk PATHS ${fbxsdk_dir}/lib/gcc/x64/release)
+find_library(fbxsdk fbxsdk PATHS ${fbxsdk_dir}/lib/release)
 
 set(commonsources
 	lib/FSEngine/FSBSA.cpp
@@ -52,6 +54,8 @@ set(commonsources
 	src/files/MaterialFile.cpp
 	src/files/ResourceLoader.cpp
 	src/files/TriFile.cpp
+	src/files/ESPWriter.cpp
+	src/files/ESPReader.cpp
 	src/program/GroupManager.cpp
 	src/program/PresetSaveDialog.cpp
 	src/render/GLExtensions.cpp
@@ -92,15 +96,38 @@ set(OSsources
 set(BSsources
 	${commonsources}
 	src/files/wxDDSImage.cpp
+	src/components/ActorAnimation.cpp
+	src/components/BuildSelection.cpp
+	src/components/CommunityShaders.cpp
+	src/components/GameSky.cpp
+	src/components/LeveledListData.cpp
+	src/files/HkxFile.cpp
 	src/program/BodySlideApp.cpp
 	src/program/NormalsGenDialog.cpp
 	src/program/PreviewWindow.cpp
+	src/program/LeveledListPreviewer.cpp
+	src/render/ContactShadows.cpp
+	src/render/GameLighting.cpp
 	src/ui/wxNormalsGenDlg.cpp
-	src/components/BuildSelection.cpp
+	)
+
+set(LLsources
+	${commonsources}
+	src/files/wxDDSImage.cpp
+	src/files/HkxFile.cpp
+	src/components/ActorAnimation.cpp
+	src/components/CommunityShaders.cpp
+	src/components/GameSky.cpp
+	src/components/LeveledListData.cpp
+	src/program/LeveledListApp.cpp
+	src/program/LeveledListPreviewer.cpp
+	src/render/ContactShadows.cpp
+	src/render/GameLighting.cpp
 	)
 
 add_executable(OutfitStudio ${OSsources})
 add_executable(BodySlide ${BSsources})
+add_executable(LeveledListViewer ${LLsources})
 
 target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
 
@@ -110,6 +137,9 @@ target_include_directories(OutfitStudio SYSTEM PRIVATE
 	/usr/include/wine/windows
 	)
 target_include_directories(BodySlide SYSTEM PRIVATE
+	/usr/include/wine/windows
+	)
+target_include_directories(LeveledListViewer SYSTEM PRIVATE
 	/usr/include/wine/windows
 	)
 target_include_directories(OutfitStudio PUBLIC
@@ -124,16 +154,35 @@ target_include_directories(BodySlide PUBLIC
 	lib/nifly/external
 	lib/TinyXML-2
 	)
+target_include_directories(LeveledListViewer PUBLIC
+	lib/gli
+	lib/nifly/include
+	lib/nifly/external
+	lib/TinyXML-2
+	)
 
 target_link_libraries(OutfitStudio
 	${wxWidgets_LIBRARIES}
 	${OPENGL_LIBRARIES}
 	${GLEW_LIBRARIES}
 	${fbxsdk}
-	xml2)
+	xml2
+	z)
 
 target_link_libraries(BodySlide
 	${wxWidgets_LIBRARIES}
 	${OPENGL_LIBRARIES}
 	${GLEW_LIBRARIES}
-	xml2)
+	fsmp
+	cbpc
+	xml2
+	z)
+
+target_link_libraries(LeveledListViewer
+	${wxWidgets_LIBRARIES}
+	${OPENGL_LIBRARIES}
+	${GLEW_LIBRARIES}
+	fsmp
+	cbpc
+	xml2
+	z)

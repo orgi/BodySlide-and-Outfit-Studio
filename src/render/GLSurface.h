@@ -10,6 +10,8 @@ See the included LICENSE file
 
 #include <wx/glcanvas.h>
 
+#include <functional>
+
 class GLSurface {
 public:
 	enum CursorType {
@@ -87,6 +89,10 @@ public:
 	nifly::Vector3 camOffset;
 	nifly::Vector3 camRot; // Turntable camera emulation.
 	nifly::Vector3 camRotOffset;
+
+	// Optional: called by RenderOneFrame before it draws the meshes (with the frame's projection and view), and by RenderMesh once the mesh's shader is in use and set up.
+	std::function<void(const glm::mat4x4&, const glm::mat4x4&)> preRenderMeshes;
+	std::function<void(Mesh*, GLShader&)> setupMeshShader;
 
 	nifly::Vector3 GetBackgroundColor() const { return colorBackground; }
 	void SetBackgroundColor(const nifly::Vector3& color) { colorBackground = color; }
@@ -320,10 +326,10 @@ public:
 	Mesh* AddVisSeamEdges(const Mesh* refMesh, bool asMesh = false);
 	std::vector<Mesh*> AddFloor(float width = 100.0f, float stepSmall = 1.0f, float stepBig = 5.0f);
 
-	Mesh* AddMeshFromNif(nifly::NifFile* nif, const std::string& shapeName, nifly::Vector3* color = nullptr);
+	Mesh* AddMeshFromNif(nifly::NifFile* nif, const std::string& shapeName, const std::string& displayName = "", nifly::Vector3* color = nullptr, bool postProcess = true);
 	void Update(const std::string& shapeName, std::vector<nifly::Vector3>* vertices, std::vector<nifly::Vector2>* uvs = nullptr, std::unordered_set<int>* changed = nullptr);
 	void Update(Mesh* m, std::vector<nifly::Vector3>* vertices, std::vector<nifly::Vector2>* uvs = nullptr, std::unordered_set<int>* changed = nullptr);
-	Mesh* ReloadMeshFromNif(nifly::NifFile* nif, std::string shapeName);
+	Mesh* ReloadMeshFromNif(nifly::NifFile* nif, const std::string& shapeName, const std::string& displayName = "", bool postProcess = true);
 	void RecalculateMeshBVH(const std::string& shapeName);
 
 	bool SetMeshVisibility(const std::string& name, bool visible = true);

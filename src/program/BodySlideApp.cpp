@@ -20,11 +20,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "../utils/PlatformUtil.h"
 #include "../utils/StringStuff.h"
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <regex>
-#include <wx/wrapsizer.h>
-#include <wx/treelist.h>
 #include <wx/debugrpt.h>
+#include <wx/treelist.h>
+#include <wx/wrapsizer.h>
 
 #ifdef WIN64
 #include <concurrent_unordered_map.h>
@@ -32,6 +34,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <ppltasks.h>
 #else
 #undef _PPL_H
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
 #endif
 
 using namespace nifly;
@@ -39,7 +45,8 @@ using namespace nifly;
 ConfigurationManager Config;
 ConfigurationManager BodySlideConfig;
 
-const std::array<wxString, 10> TargetGames = {"Fallout3", "FalloutNewVegas", "Skyrim", "Fallout4", "SkyrimSpecialEdition", "Fallout4VR", "SkyrimVR", "Fallout76", "Oblivion", "Starfield"};
+const std::array<wxString, 10> TargetGames
+	= {"Fallout3", "FalloutNewVegas", "Skyrim", "Fallout4", "SkyrimSpecialEdition", "Fallout4VR", "SkyrimVR", "Fallout76", "Oblivion", "Starfield"};
 const std::array<wxLanguage, 37> SupportedLangs = {wxLANGUAGE_ENGLISH,	  wxLANGUAGE_AFRIKAANS,		   wxLANGUAGE_ARABIC,  wxLANGUAGE_CATALAN,	  wxLANGUAGE_CZECH,
 												   wxLANGUAGE_DANISH,	  wxLANGUAGE_GERMAN,		   wxLANGUAGE_GREEK,   wxLANGUAGE_SPANISH,	  wxLANGUAGE_BASQUE,
 												   wxLANGUAGE_FINNISH,	  wxLANGUAGE_FRENCH,		   wxLANGUAGE_HINDI,   wxLANGUAGE_HUNGARIAN,  wxLANGUAGE_INDONESIAN,
@@ -63,7 +70,8 @@ wxBEGIN_EVENT_TABLE(BodySlideFrame, wxFrame)
 	EVT_TEXT_ENTER(XRCID("presetFilter"), BodySlideFrame::OnPresetFilterChanged)
 	EVT_TEXT(XRCID("presetFilter"), BodySlideFrame::OnPresetFilterChanged)
 	EVT_TIMER(DELAYLOAD_TIMER, BodySlideFrame::OnDelayLoad)
-	EVT_CHOICE(XRCID("outfitChoice"), BodySlideFrame::OnChooseOutfit)
+	EVT_TIMER(OUTFIT_FILTER_TIMER, BodySlideFrame::OnOutfitFilterTimer)
+	EVT_COMBOBOX(XRCID("outfitChoice"), BodySlideFrame::OnChooseOutfit)
 	EVT_CHOICE(XRCID("presetChoice"), BodySlideFrame::OnChoosePreset)
 
 	EVT_BUTTON(XRCID("btnDeleteProject"), BodySlideFrame::OnDeleteProject)
@@ -76,6 +84,7 @@ wxBEGIN_EVENT_TABLE(BodySlideFrame, wxFrame)
 	EVT_BUTTON(XRCID("btnBuildBatch"), BodySlideFrame::OnBatchBuild)
 	EVT_BUTTON(XRCID("btnBuild"), BodySlideFrame::OnBuildBodies)
 	EVT_BUTTON(XRCID("btnOutfitStudio"), BodySlideFrame::OnOutfitStudio)
+	EVT_BUTTON(XRCID("btnLeveledLists"), BodySlideFrame::OnLeveledLists)
 	EVT_BUTTON(XRCID("btnSettings"), BodySlideFrame::OnSettings)
 	EVT_BUTTON(XRCID("btnAbout"), BodySlideFrame::OnAbout)
 	EVT_BUTTON(XRCID("btnSavePreset"), BodySlideFrame::OnSavePreset)
@@ -93,7 +102,7 @@ wxBEGIN_EVENT_TABLE(BodySlideFrame, wxFrame)
 	EVT_MENU(XRCID("menuBrowseOutfitFolder"), BodySlideFrame::OnBrowseOutfitFolder)
 	EVT_MENU(XRCID("menuSaveGroups"), BodySlideFrame::OnSaveGroups)
 
-	EVT_MOVE_END(BodySlideFrame::OnMoveWindow)
+	EVT_MOVE(BodySlideFrame::OnMoveWindow)
 	EVT_SIZE(BodySlideFrame::OnSetSize)
 wxEND_EVENT_TABLE()
 
@@ -398,7 +407,7 @@ void BodySlideApp::LoadData() {
 
 void BodySlideApp::CharHook(wxKeyEvent& event) {
 	wxWindow* w = (wxWindow*)event.GetEventObject();
-	if (!w) {
+	if (!w || !sliderView) {
 		event.Skip();
 		return;
 	}
@@ -409,19 +418,18 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 	if (event.ControlDown()) {
 		if (event.ShiftDown()) {
 			if (keyCode == (int)'A') {
-				if (sliderView) {
-					if (sliderView->outfitsearch)
-						sliderView->outfitsearch->Clear();
+				if (sliderView->outfitsearch)
+					sliderView->outfitsearch->Clear();
 
-					if (sliderView->search)
-						sliderView->search->Clear();
+				if (sliderView->search)
+					sliderView->search->Clear();
 
-					if (sliderView->sliderFilter)
-						sliderView->sliderFilter->Clear();
+				if (sliderView->sliderFilter)
+					sliderView->sliderFilter->Clear();
 
-					if (sliderView->presetFilter)
-						sliderView->presetFilter->Clear();
-				}
+				if (sliderView->presetFilter)
+					sliderView->presetFilter->Clear();
+
 				return;
 			}
 		}
@@ -432,6 +440,7 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 				if (curSel > 0) {
 					sliderView->outfitChoice->SetSelection(curSel - 1);
 					ActivateOutfit(sliderView->outfitChoice->GetStringSelection().ToUTF8().data());
+					sliderView->outfitChoice->SetFocus();
 				}
 			}
 			return;
@@ -444,6 +453,7 @@ void BodySlideApp::CharHook(wxKeyEvent& event) {
 				if (curCount > 0 && curSel < curCount - 1) {
 					sliderView->outfitChoice->Select(curSel + 1);
 					ActivateOutfit(sliderView->outfitChoice->GetStringSelection().ToUTF8().data());
+					sliderView->outfitChoice->SetFocus();
 				}
 			}
 			return;
@@ -534,6 +544,7 @@ std::string BodySlideApp::GetProjectPath() const {
 }
 
 void BodySlideApp::RefreshOutfitList() {
+	cachedPopulatedOutfits.clear(); // Invalidate cache — data is being re-read from disk
 	LoadSliderSets();
 	PopulateOutfitList("");
 }
@@ -545,6 +556,7 @@ int BodySlideApp::LoadSliderSets() {
 	outfitNameOrder.clear();
 	outfitHasZaps.clear();
 	outFileCount.clear();
+	lastDisplayedOutfits.clear();
 
 	wxArrayString files;
 	wxDir::GetAllFiles(wxString::FromUTF8(GetProjectPath()) + "/SliderSets", &files, "*.osp");
@@ -592,7 +604,7 @@ int BodySlideApp::LoadSliderSets() {
 				}
 
 				if (hasZaps)
-					outfitHasZaps.push_back(o);
+					outfitHasZaps.insert(o);
 			}
 
 			sliderDoc.GetSetOutputFilePath(o, outFilePath);
@@ -634,7 +646,7 @@ void BodySlideApp::ActivateOutfit(const std::string& outfitName) {
 	if (error)
 		wxLogError("Failed to load set '%s' from slider set list (%d).", outfitName, error);
 
-	PopulateOutfitList(outfitName);
+	sliderView->SelectOutfit(wxString::FromUTF8(outfitName));
 
 	ActivatePreset(activePreset, false);
 	InitPreview();
@@ -785,14 +797,22 @@ void BodySlideApp::PopulateOutfitList(const std::string& select) {
 	if (!select.empty())
 		myselect = select;
 
-	wxArrayString items;
-
 	size_t n = outfitNameSource.size();
 	if (n == 0)
 		return;
 
 	ApplyOutfitFilter();
 
+	// Skip the expensive Clear+Append on the wxChoice widget when the visible
+	// item set has not changed. This is the common case during typing in the
+	// search box — only the selection highlight needs updating.
+	if (filteredOutfits == cachedPopulatedOutfits) {
+		sliderView->SelectOutfit(wxString::FromUTF8(myselect));
+		return;
+	}
+	cachedPopulatedOutfits = filteredOutfits;
+
+	wxArrayString items;
 	items.reserve(filteredOutfits.size());
 	for (auto& fo : filteredOutfits)
 		items.Add(wxString::FromUTF8(fo));
@@ -1019,6 +1039,7 @@ void BodySlideApp::LaunchOutfitStudio(const wxString& args) {
 #endif
 
 	wxString osExecCmd = wxString::Format("\"%s/%s\" %s", wxString::FromUTF8(Config["AppDir"]), osExec, args);
+	wxLogMessage("Launching Outfit Studio via command: %s", osExecCmd);
 
 	if (!wxExecute(osExecCmd, wxEXEC_ASYNC)) {
 		wxLogError("Failed to execute '%s' process.", osExecCmd);
@@ -1074,20 +1095,22 @@ static std::vector<ContinuousRange> FindContinuousRanges(const std::vector<uint1
 	for (; endIndex < source.size(); ++endIndex) {
 		int value = (int)source[endIndex];
 		if (value != lastValue + 1) {
-			ranges.emplace_back(ContinuousRange{ source[startIndex], endIndex - startIndex });
+			ranges.emplace_back(ContinuousRange{source[startIndex], endIndex - startIndex});
 			startIndex = endIndex;
 		}
 		lastValue = value;
 	}
 
-	ranges.emplace_back(ContinuousRange{ source[startIndex], endIndex - startIndex });
+	ranges.emplace_back(ContinuousRange{source[startIndex], endIndex - startIndex});
 
 	return ranges;
 }
 
-bool BodySlideApp::WriteMorphTRI(const std::string& triPath, SliderSet& sliderSet, NifFile& nif, std::unordered_map<std::string, std::vector<uint16_t>>& zapIndices) {
-	DiffDataSets currentDiffs;
-	sliderSet.LoadSetDiffData(currentDiffs);
+bool BodySlideApp::WriteMorphTRI(const std::string& triPath, SliderSet& sliderSet, NifFile& nif, std::unordered_map<std::string, std::vector<uint16_t>>& zapIndices, DiffDataSets* diffData) {
+	DiffDataSets localDiffs;
+	DiffDataSets& currentDiffs = (diffData ? *diffData : localDiffs);
+	if (!diffData)
+		sliderSet.LoadSetDiffData(currentDiffs);
 
 	TriFile tri;
 	std::string triFilePath = triPath + ".tri";
@@ -1288,12 +1311,20 @@ void BodySlideApp::InitPreview() {
 		}
 		else if (zapIdx.size() > 0) {
 			// Preview Window has been opened for this shape before, zap the diff verts before applying them to the shape
-			for (int z = zapIdx.size() - 1; z >= 0; z--) {
-				if (zapIdx[z] >= verts.size())
+			size_t finalSize = verts.size();
+			size_t zi = 0;
+			size_t dest = 0;
+			for (size_t src = 0; src < finalSize; src++) {
+				if (zi < zapIdx.size() && src == zapIdx[zi]) {
+					zi++;
 					continue;
-				verts.erase(verts.begin() + zapIdx[z]);
-				uvs.erase(uvs.begin() + zapIdx[z]);
+				}
+				verts[dest] = verts[src];
+				uvs[dest] = uvs[src];
+				dest++;
 			}
+			verts.resize(dest);
+			uvs.resize(dest);
 			PreviewMod.SetVertsForShape(shape, verts);
 			PreviewMod.SetUvsForShape(shape, uvs);
 		}
@@ -1356,13 +1387,19 @@ void BodySlideApp::UpdatePreview() {
 
 		// Zap deleted verts before applying to the shape
 		if (zapIdx.size() > 0) {
-			for (int z = zapIdx.size() - 1; z >= 0; z--) {
-				if (zapIdx[z] >= verts.size())
+			size_t zi = 0;
+			size_t dest = 0;
+			for (size_t src = 0; src < verts.size(); src++) {
+				if (zi < zapIdx.size() && src == zapIdx[zi]) {
+					zi++;
 					continue;
-
-				verts.erase(verts.begin() + zapIdx[z]);
-				uvs.erase(uvs.begin() + zapIdx[z]);
+				}
+				verts[dest] = verts[src];
+				uvs[dest] = uvs[src];
+				dest++;
 			}
+			verts.resize(dest);
+			uvs.resize(dest);
 		}
 		preview->UpdateMeshes(it->first, &verts, &uvs);
 	}
@@ -1834,8 +1871,7 @@ void BodySlideApp::InitLanguage() {
 		}
 	}
 	else {
-		wxLogError("The system language '%d' is not supported by your system. Try installing support for this language.", lang);
-		wxMessageBox(wxString::Format(_("The system language '%d' is not supported by your system. Try installing support for this language."), lang));
+		wxLogError("The system language '%d' is not supported by your system. Falling back to English.", lang);
 
 		locale = new wxLocale(wxLANGUAGE_ENGLISH);
 		lang = wxLANGUAGE_ENGLISH;
@@ -2015,7 +2051,7 @@ void BodySlideApp::ApplyOutfitFilter() {
 			filteredOut = true;
 
 		if (!filteredOut && filterHasZaps) {
-			if (std::find(outfitHasZaps.cbegin(), outfitHasZaps.cend(), no) == outfitHasZaps.cend())
+			if (outfitHasZaps.count(no) == 0)
 				filteredOut = true;
 		}
 
@@ -2025,31 +2061,31 @@ void BodySlideApp::ApplyOutfitFilter() {
 
 
 	if (outfitSrch.empty()) {
-		for (auto& w : workFilterList)
-			filteredOutfits.push_back(w);
+		filteredOutfits = std::move(workFilterList);
 	}
 	else {
-		wxString searchStr = wxString::FromUTF8(outfitSrch);
-		searchStr.MakeLower();
-
 		if (regexFilterOutfits) {
-			std::regex re;
-
-			for (auto& filterEntry : workFilterList) {
-				try {
-					re.assign(outfitSrch, std::regex::icase);
+			try {
+				std::regex re(outfitSrch, std::regex::icase | std::regex::optimize);
+				for (auto& filterEntry : workFilterList) {
 					if (std::regex_search(filterEntry, re))
 						filteredOutfits.push_back(filterEntry);
 				}
-				catch (std::regex_error&) {
-				}
+			}
+			catch (std::regex_error&) {
 			}
 		}
 		else {
+			// Case-insensitive substring search using std::string (avoids wxString overhead)
+			std::string searchLower = outfitSrch;
+			std::transform(searchLower.begin(), searchLower.end(), searchLower.begin(), [](unsigned char c) { return std::tolower(c); });
+
 			for (auto& filterEntry : workFilterList) {
-				wxString entryStr = wxString::FromUTF8(filterEntry);
-				if (entryStr.Lower().Contains(searchStr))
-					filteredOutfits.push_back(entryStr.ToUTF8().data());
+				std::string entryLower = filterEntry;
+				std::transform(entryLower.begin(), entryLower.end(), entryLower.begin(), [](unsigned char c) { return std::tolower(c); });
+
+				if (entryLower.find(searchLower) != std::string::npos)
+					filteredOutfits.push_back(filterEntry);
 			}
 		}
 	}
@@ -2110,6 +2146,11 @@ void BodySlideApp::LoadPresets(const std::string& sliderSet) {
 }
 
 int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNormals) {
+	auto scope_guard = std::unique_ptr<void, std::function<void(void*)>>((void*)1, [&](void*) {
+		refNormalsCache.clear();
+		std::map<std::string, nifly::NifFile, case_insensitive_compare>().swap(refNormalsCache);
+	});
+
 	std::string inputFileName = activeSet.GetInputFileName();
 	NifFile nifSmall;
 	NifFile nifBig;
@@ -2197,8 +2238,6 @@ int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNo
 		wxMessageBox(msg, _("Process Successful"));
 		return 0;
 	}
-
-	refNormalsCache.clear();
 
 	std::fstream file;
 	PlatformUtil::OpenFileStream(file, inputFileName, std::ios::in | std::ios::binary);
@@ -2312,7 +2351,7 @@ int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNo
 		// Remove everything before and including the meshes path
 		triPathTrimmed = std::regex_replace(triPathTrimmed, std::regex(".*meshes\\\\", std::regex_constants::icase), "");
 
-		if (!WriteMorphTRI(outFileNameBig, activeSet, nifBig, zapIdxAll)) {
+		if (!WriteMorphTRI(outFileNameBig, activeSet, nifBig, zapIdxAll, &dataSets)) {
 			wxLogError("Failed to write TRI file to '%s'!", triPath);
 			wxMessageBox(wxString().Format(_("Failed to write TRI file to the following location\n\n%s"), triPath), _("Unable to process"), wxOK | wxICON_ERROR);
 		}
@@ -2428,11 +2467,17 @@ int BodySlideApp::BuildBodies(bool localPath, bool clean, bool tri, bool forceNo
 
 	wxLogMessage("%s", msg);
 	wxMessageBox(msg, _("Process Successful"));
+
 	return 0;
 }
 
 int BodySlideApp::BuildListBodies(
 	std::vector<std::string>& outfitList, std::map<std::string, std::string>& failedOutfits, bool clean, bool tri, bool forceNormals, const std::string& custPath) {
+	auto scope_guard = std::unique_ptr<void, std::function<void(void*)>>((void*)1, [&](void*) {
+		refNormalsCache.clear();
+		std::map<std::string, nifly::NifFile, case_insensitive_compare>().swap(refNormalsCache);
+	});
+
 	std::string datapath = custPath;
 
 	wxLogMessage("Started batch build with options: Custom Path = %s, Cleaning = %s, TRI = %s",
@@ -2555,7 +2600,7 @@ int BodySlideApp::BuildListBodies(
 
 				treeListCtrl->Expand(rootItem);
 			}
-			
+
 			bool checkBoxReverting = false;
 			auto handler = [&](wxTreeListEvent& e) {
 				if (checkBoxReverting) {
@@ -2694,28 +2739,32 @@ int BodySlideApp::BuildListBodies(
 		}
 	}
 
-	refNormalsCache.clear();
-
 	wxProgressDialog progWnd(_("Processing Outfits"), _("Starting..."), 1000, sliderView, wxPD_AUTO_HIDE | wxPD_APP_MODAL | wxPD_ELAPSED_TIME);
 	progWnd.SetSize(400, 150);
 	float progstep = 1000.0f / outfitList.size();
 	std::atomic<int> count = 0;
 
+	std::mutex refNormalsMutex;
 #ifdef _PPL_H
 	concurrency::concurrent_unordered_map<std::string, std::string> failedOutfitsCon;
 #else
+	std::mutex failedMutex;
 	std::unordered_map<std::string, std::string> failedOutfitsCon;
 #endif
 
-	auto buildOutfit = [&](const std::string& outfit) {
-		wxString progMsg = wxString::Format(_("Processing '%s' (%d of %d)..."), wxString::FromUTF8(outfit), ++count, (int)outfitList.size());
-		progWnd.Update((int)(count * progstep) - 1, progMsg);
-		progWnd.Fit();
+	// Load BuildSelection file for zap choices
+	BuildSelectionFile buildSelFile;
+	BuildSelection buildSelection;
+	GetBuildSelection(buildSelFile, buildSelection);
 
-		wxLogMessage(progMsg);
+	auto buildOutfit = [&](const std::string& outfit) {
+		++count;
 
 		/* Load set */
 		if (outfitNameSource.find(outfit) == outfitNameSource.end()) {
+#ifndef _PPL_H
+			std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 			failedOutfitsCon[outfit] = _("No recorded outfit name source");
 			return;
 		}
@@ -2727,11 +2776,17 @@ int BodySlideApp::BuildListBodies(
 		sliderDoc.Open(outfitNameSource[outfit]);
 		if (!sliderDoc.fail()) {
 			if (sliderDoc.GetSet(outfit, currentSet)) {
+#ifndef _PPL_H
+				std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 				failedOutfitsCon[outfit] = _("Unable to get slider set from file: ") + outfitNameSource[outfit];
 				return;
 			}
 		}
 		else {
+#ifndef _PPL_H
+			std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 			failedOutfitsCon[outfit] = _("Unable to open slider set file: ") + outfitNameSource[outfit];
 			return;
 		}
@@ -2767,6 +2822,9 @@ int BodySlideApp::BuildListBodies(
 		NifFile nifBig;
 		NifFile nifSmall;
 		if (nifBig.Load(file)) {
+#ifndef _PPL_H
+			std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 			failedOutfitsCon[outfit] = _("Unable to load input nif: ") + currentSet.GetInputFileName();
 			return;
 		}
@@ -2775,11 +2833,6 @@ int BodySlideApp::BuildListBodies(
 			nifSmall.CopyFrom(nifBig);
 
 		currentSet.LoadSetDiffData(currentDiffs);
-
-		// Load BuildSelection file for zap choices
-		BuildSelectionFile buildSelFile;
-		BuildSelection buildSelection;
-		GetBuildSelection(buildSelFile, buildSelection);
 
 		bool keepZappedShapes = currentSet.KeepZappedShapes();
 
@@ -2927,8 +2980,10 @@ int BodySlideApp::BuildListBodies(
 			if (!it->second.lockNormals) {
 				nifBig.CalcNormalsForShape(shape, forceNormals, it->second.smoothSeamNormals);
 
-				if (forceNormals)
+				if (forceNormals) {
+					std::lock_guard<std::mutex> lock(refNormalsMutex);
 					ApplyReferenceNormals(nifBig);
+				}
 			}
 
 			nifBig.CalcTangentsForShape(shape);
@@ -2949,8 +3004,10 @@ int BodySlideApp::BuildListBodies(
 				if (!it->second.lockNormals) {
 					nifSmall.CalcNormalsForShape(shapeSmall, forceNormals, it->second.smoothSeamNormals);
 
-					if (forceNormals)
+					if (forceNormals) {
+						std::lock_guard<std::mutex> lock(refNormalsMutex);
 						ApplyReferenceNormals(nifSmall);
+					}
 				}
 
 				nifSmall.CalcTangentsForShape(shapeSmall);
@@ -2967,13 +3024,14 @@ int BodySlideApp::BuildListBodies(
 			zapIdx.clear();
 		}
 
-		currentDiffs.Clear();
-
 		/* Create directory for the outfit */
 		wxString dir = wxString::FromUTF8(datapath + currentSet.GetOutputPath());
 		bool success = wxFileName::Mkdir(dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL);
 
 		if (!success) {
+#ifndef _PPL_H
+			std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 			failedOutfitsCon[outfit] = _("Unable to create destination directory: ") + dir.ToUTF8().data();
 			return;
 		}
@@ -3002,7 +3060,7 @@ int BodySlideApp::BuildListBodies(
 												std::regex(".*meshes\\\\", std::regex_constants::icase),
 												""); // Remove everything before and including the meshes path
 
-			if (!WriteMorphTRI(outFileNameBig, currentSet, nifBig, zapIdxAll))
+			if (!WriteMorphTRI(outFileNameBig, currentSet, nifBig, zapIdxAll, &currentDiffs))
 				wxLogError("Failed to create TRI file to '%s'!", triPath);
 
 			if (targetGame != FO4 && targetGame != FO4VR && targetGame != FO76) {
@@ -3051,6 +3109,9 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileBig, outFileNameBig, std::ios::out | std::ios::binary);
 
 			if (nifBig.Save(fileBig, nifOptions)) {
+#ifndef _PPL_H
+				std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameBig;
 				return;
 			}
@@ -3059,6 +3120,9 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileSmall, outFileNameSmall, std::ios::out | std::ios::binary);
 
 			if (nifSmall.Save(fileSmall, nifOptions)) {
+#ifndef _PPL_H
+				std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameSmall;
 				return;
 			}
@@ -3070,25 +3134,72 @@ int BodySlideApp::BuildListBodies(
 			PlatformUtil::OpenFileStream(fileBig, outFileNameBig, std::ios::out | std::ios::binary);
 
 			if (nifBig.Save(fileBig, nifOptions)) {
+#ifndef _PPL_H
+				std::lock_guard<std::mutex> lock(failedMutex);
+#endif
 				failedOutfitsCon[outfit] = _("Unable to save nif file: ") + outFileNameBig;
 				return;
 			}
 		}
+
+		currentDiffs.Clear();
 	};
 
 	// Multi-threading for 64-bit only due to memory limits of 32-bit builds
 #ifdef _PPL_H
+	concurrency::cancellation_token_source cts;
 	// Parallel loop is run inside a task
-	auto buildTask = concurrency::create_task([&] { concurrency::parallel_for_each(outfitList.begin(), outfitList.end(), buildOutfit); });
+	auto buildTask = concurrency::create_task([&] { concurrency::parallel_for_each(outfitList.begin(), outfitList.end(), buildOutfit); }, cts.get_token());
 
 	// Yield outside of task
 	while (!buildTask.is_done()) {
+		int curCount = count.load();
+		wxString progMsg = wxString::Format(_("Processing outfits (%d of %d)..."), curCount, (int)outfitList.size());
+		if (!progWnd.Update((int)(curCount * progstep), progMsg))
+			cts.cancel();
+
 		Yield();
 		wxMilliSleep(100);
 	}
 #else
-	for (auto& outfit : outfitList) {
-		buildOutfit(outfit);
+	// Run builds in parallel using std::async
+	unsigned int numThreads = std::max(1u, std::thread::hardware_concurrency());
+	std::vector<std::future<void>> futures;
+	size_t nextOutfit = 0;
+	bool cancelled = false;
+
+	while (nextOutfit < outfitList.size() || !futures.empty()) {
+		// Launch new tasks up to thread limit
+		while (!cancelled && futures.size() < numThreads && nextOutfit < outfitList.size()) {
+			const std::string& outfit = outfitList[nextOutfit++];
+			futures.push_back(std::async(std::launch::async, buildOutfit, outfit));
+		}
+
+		// Reap completed futures and update progress
+		for (auto it = futures.begin(); it != futures.end();) {
+			if (it->wait_for(std::chrono::milliseconds(10)) == std::future_status::ready) {
+				it->get();
+				it = futures.erase(it);
+
+				// Update progress occasionally
+				int curCount = count.load();
+				if (curCount % 10 == 0 || nextOutfit == outfitList.size() || (cancelled && futures.empty())) {
+					wxString progMsg = wxString::Format(_("Processing outfits (%d of %d)..."), curCount, (int)outfitList.size());
+					if (!progWnd.Update((int)(curCount * progstep), progMsg)) {
+						cancelled = true;
+						nextOutfit = outfitList.size();
+					}
+				}
+			}
+			else {
+				++it;
+			}
+		}
+
+		if (!futures.empty()) {
+			Yield();
+			wxMilliSleep(20);
+		}
 	}
 #endif
 
@@ -3123,6 +3234,7 @@ void BodySlideApp::GroupBuild(const std::vector<std::string>& groupNames) {
 	}
 
 	std::vector<std::string> groups;
+	sliderManager.ClearPresets();
 	sliderManager.LoadPresets(GetProjectPath() + "/SliderPresets", "", groups, true);
 
 	std::map<std::string, std::string> failedOutfits;
@@ -3210,7 +3322,8 @@ int BodySlideApp::SaveSliderPositions(const std::string& outputFile, const std::
 }
 
 BodySlideFrame::BodySlideFrame(BodySlideApp* a, const wxSize& size)
-	: delayLoad(this, DELAYLOAD_TIMER) {
+	: delayLoad(this, DELAYLOAD_TIMER)
+	, outfitFilterTimer(this, OUTFIT_FILTER_TIMER) {
 	app = a;
 
 	wxXmlResource* xrc = wxXmlResource::Get();
@@ -3228,9 +3341,15 @@ BodySlideFrame::BodySlideFrame(BodySlideApp* a, const wxSize& size)
 		return;
 	}
 
-	outfitChoice = (wxChoice*)FindWindowByName("outfitChoice", this);
+	outfitChoice = (wxComboBox*)FindWindowByName("outfitChoice", this);
 	presetChoice = (wxChoice*)FindWindowByName("presetChoice", this);
 	btnSavePreset = (wxButton*)FindWindowByName("btnSavePreset", this);
+
+	// Prevent wxChoice from growing to fit the widest item on GTK
+	if (outfitChoice)
+		outfitChoice->SetMinSize(outfitChoice->FromDIP(wxSize(200, -1)));
+	if (presetChoice)
+		presetChoice->SetMinSize(presetChoice->FromDIP(wxSize(200, -1)));
 
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/BatchBuild.xrc");
 	xrc->Load(wxString::FromUTF8(Config["AppDir"]) + "/res/xrc/Settings.xrc");
@@ -3379,8 +3498,8 @@ void BodySlideFrame::OnEnterClose(wxKeyEvent& event) {
 
 void BodySlideFrame::OnEnterSliderWindow(wxMouseEvent& event) {
 	if (this->IsActive()) {
-		if (!this->FindFocus()->IsKindOf(wxClassInfo::FindClass("wxTextCtrl")) &&
-			!this->FindFocus()->IsKindOf(wxClassInfo::FindClass("wxSearchCtrl"))) {
+		wxWindow* focused = this->FindFocus();
+		if (focused && !focused->IsKindOf(wxClassInfo::FindClass("wxTextCtrl")) && !focused->IsKindOf(wxClassInfo::FindClass("wxSearchCtrl"))) {
 			wxScrolledWindow* sw = (wxScrolledWindow*)event.GetEventObject();
 			sw->SetFocusIgnoringChildren();
 		}
@@ -3497,8 +3616,8 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 	if (!outfitChoice)
 		return;
 
-	outfitChoice->Clear();
-	outfitChoice->Append(items);
+	outfitChoice->Freeze();
+	outfitChoice->Set(items);
 	if (!outfitChoice->SetStringSelection(selectItem)) {
 		int i = wxNOT_FOUND;
 		if (selectItem.empty())
@@ -3510,12 +3629,21 @@ void BodySlideFrame::PopulateOutfitList(const wxArrayString& items, const wxStri
 
 		outfitChoice->SetSelection(i);
 	}
+	outfitChoice->Thaw();
+}
+
+void BodySlideFrame::SelectOutfit(const wxString& selectItem) {
+	if (!outfitChoice)
+		return;
+
+	outfitChoice->SetStringSelection(selectItem);
 }
 
 void BodySlideFrame::PopulatePresetList(const wxArrayString& items, const wxString& selectItem) {
 	if (!presetChoice)
 		return;
 
+	presetChoice->Freeze();
 	presetChoice->Clear();
 	presetChoice->Append(items);
 	if (!presetChoice->SetStringSelection(selectItem)) {
@@ -3529,6 +3657,7 @@ void BodySlideFrame::PopulatePresetList(const wxArrayString& items, const wxStri
 
 		presetChoice->SetSelection(i);
 	}
+	presetChoice->Thaw();
 }
 
 void BodySlideFrame::SetSliderPosition(const wxString& name, float newValue, short HiLo) {
@@ -3681,10 +3810,16 @@ void BodySlideFrame::OnSliderReadoutChange(wxCommandEvent& event) {
 }
 
 void BodySlideFrame::OnSearchChange(wxCommandEvent& WXUNUSED(event)) {
-	app->PopulateOutfitList("");
+	// Debounce: restart timer on each keystroke, filter runs after typing pauses
+	outfitFilterTimer.Start(200, wxTIMER_ONE_SHOT);
 }
 
 void BodySlideFrame::OnOutfitSearchChange(wxCommandEvent& WXUNUSED(event)) {
+	// Debounce: restart timer on each keystroke, filter runs after typing pauses
+	outfitFilterTimer.Start(200, wxTIMER_ONE_SHOT);
+}
+
+void BodySlideFrame::OnOutfitFilterTimer(wxTimerEvent& WXUNUSED(event)) {
 	app->PopulateOutfitList("");
 }
 
@@ -4362,6 +4497,21 @@ void BodySlideFrame::OnOutfitStudio(wxCommandEvent& WXUNUSED(event)) {
 	app->LaunchOutfitStudio();
 }
 
+void BodySlideFrame::OnLeveledLists(wxCommandEvent& WXUNUSED(event)) {
+	app->ShowLeveledListPreviewer();
+}
+
+void BodySlideApp::ShowLeveledListPreviewer() {
+	if (llPreviewer) {
+		llPreviewer->Raise();
+		return;
+	}
+
+	llPreviewer = new LeveledListPreviewer(this);
+	llPreviewer->Bind(wxEVT_LEVELEDLIST_CLOSED, [this](wxCommandEvent&) { llPreviewer = nullptr; });
+	llPreviewer->Show();
+}
+
 void BodySlideFrame::OnChooseTargetGame(wxCommandEvent& event) {
 	wxChoice* choiceTargetGame = (wxChoice*)event.GetEventObject();
 	wxWindow* parent = choiceTargetGame->GetGrandParent();
@@ -4665,7 +4815,13 @@ void BodySlideFrame::OnEditProject(wxCommandEvent& WXUNUSED(event)) {
 
 SliderCategoryUI::SliderCategoryUI() {}
 
-bool SliderCategoryUI::Create(wxScrolledWindow* scrollWindow, wxSizer* sliderLayout, wxSizer* categoryTabSizer, const std::string& name, const std::vector<std::string>& sliders, bool pEnabled, bool pOneSize) {
+bool SliderCategoryUI::Create(wxScrolledWindow* scrollWindow,
+							  wxSizer* sliderLayout,
+							  wxSizer* categoryTabSizer,
+							  const std::string& name,
+							  const std::vector<std::string>& sliders,
+							  bool pEnabled,
+							  bool pOneSize) {
 	categoryName = name;
 	sliderNames = sliders;
 
