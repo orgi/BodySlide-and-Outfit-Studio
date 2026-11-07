@@ -269,23 +269,25 @@ NpcSkinDialog::Textures NpcSkinDialog::FieldTextures(std::array<bool, 3>& change
 }
 
 void NpcSkinDialog::OnChooseFolder(wxCommandEvent& WXUNUSED(event)) {
-	std::string textures = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures");
+	std::string textures = lldata::LeveledListData::ResolveCaseInsensitiveFolder(dataPath_, "textures");
 	if (textures.empty())
 		textures = dataPath_ + "textures";
-	// Start in the last chosen folder, else in the folder of the body's diffuse texture
+	// Start in the folder chosen last (in this dialog, else remembered), else in the folder of the body's diffuse texture
 	std::string startDir = textures;
-	std::string startFolder = TxstPath(folderText_->GetValue().ToStdString(wxConvUTF8));
-	if (startFolder.empty()) {
-		const std::string diffuse = TxstPath(fields_[0][0]->GetValue().ToStdString(wxConvUTF8));
-		auto slash = diffuse.find_last_of('\\');
-		if (slash != std::string::npos)
-			startFolder = diffuse.substr(0, slash);
-	}
-	if (!startFolder.empty()) {
-		std::replace(startFolder.begin(), startFolder.end(), '\\', '/');
-		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures/" + startFolder);
-		if (!resolved.empty())
+	const std::string diffuse = TxstPath(fields_[0][0]->GetValue().ToStdString(wxConvUTF8));
+	const auto slash = diffuse.find_last_of('\\');
+	const std::string candidates[] = {TxstPath(folderText_->GetValue().ToStdString(wxConvUTF8)),
+									  TxstPath(Config["LLPreviewer/BodyTexturesFolder"]),
+									  slash != std::string::npos ? diffuse.substr(0, slash) : std::string()};
+	for (std::string candidate : candidates) {
+		if (candidate.empty())
+			continue;
+		std::replace(candidate.begin(), candidate.end(), '\\', '/');
+		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitiveFolder(dataPath_, "textures/" + candidate);
+		if (!resolved.empty()) {
 			startDir = resolved;
+			break;
+		}
 	}
 	wxDirDialog dialog(this, _("Choose a folder with textures"), wxString::FromUTF8(startDir), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
 	if (dialog.ShowModal() != wxID_OK)
@@ -351,6 +353,7 @@ void NpcSkinDialog::OnChooseFolder(wxCommandEvent& WXUNUSED(event)) {
 	}
 
 	folderText_->SetValue(wxString::FromUTF8(folder));
+	Config.SetValue("LLPreviewer/BodyTexturesFolder", folder);
 	wxString result = wxString::Format(_("%d of %d textures were taken from the folder."), found, total);
 	if (!missing.empty()) {
 		wxString names;
@@ -378,7 +381,7 @@ void NpcSkinDialog::OnChooseFolder(wxCommandEvent& WXUNUSED(event)) {
 }
 
 void NpcSkinDialog::OnBrowse(int part, int field) {
-	std::string textures = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures");
+	std::string textures = lldata::LeveledListData::ResolveCaseInsensitiveFolder(dataPath_, "textures");
 	if (textures.empty())
 		textures = dataPath_ + "textures";
 	std::string startDir = textures;
@@ -387,7 +390,7 @@ void NpcSkinDialog::OnBrowse(int part, int field) {
 	if (slash != std::string::npos) {
 		std::string folder = value.substr(0, slash);
 		std::replace(folder.begin(), folder.end(), '\\', '/');
-		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(dataPath_, "textures/" + folder);
+		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitiveFolder(dataPath_, "textures/" + folder);
 		if (!resolved.empty())
 			startDir = resolved;
 	}

@@ -133,7 +133,7 @@ void LeveledListData::IndexNpcs() {
 /// Recursive helper: resolve components[idx..] starting from currentDir.
 /// Tries exact match first, then all other case-insensitive matches (handles
 /// duplicate dirs like Clothes/ and clothes/ on a case-sensitive filesystem).
-static std::string ResolveCaseInsensitiveImpl(const wxString& currentDir, const std::vector<std::string>& components, size_t idx) {
+static std::string ResolveCaseInsensitiveImpl(const wxString& currentDir, const std::vector<std::string>& components, size_t idx, bool folder) {
 	if (idx >= components.size())
 		return {};
 
@@ -144,12 +144,12 @@ static std::string ResolveCaseInsensitiveImpl(const wxString& currentDir, const 
 	// Try exact match first (fast path)
 	wxString exact = currentDir + target;
 	if (isLast) {
-		if (wxFileName::FileExists(exact))
+		if (folder ? wxFileName::DirExists(exact) : wxFileName::FileExists(exact))
 			return exact.ToStdString();
 	}
 	else {
 		if (wxFileName::DirExists(exact)) {
-			std::string result = ResolveCaseInsensitiveImpl(exact + "/", components, idx + 1);
+			std::string result = ResolveCaseInsensitiveImpl(exact + "/", components, idx + 1, folder);
 			if (!result.empty())
 				return result;
 			// exact dir exists but path didn't resolve — fall through to try other case variants
@@ -167,12 +167,12 @@ static std::string ResolveCaseInsensitiveImpl(const wxString& currentDir, const 
 		if (entry.Lower() == targetLower && entry != target) { // skip exact (already tried)
 			wxString candidate = currentDir + entry;
 			if (isLast) {
-				if (wxFileName::FileExists(candidate))
+				if (folder ? wxFileName::DirExists(candidate) : wxFileName::FileExists(candidate))
 					return candidate.ToStdString();
 			}
 			else {
 				if (wxFileName::DirExists(candidate)) {
-					std::string result = ResolveCaseInsensitiveImpl(candidate + "/", components, idx + 1);
+					std::string result = ResolveCaseInsensitiveImpl(candidate + "/", components, idx + 1, folder);
 					if (!result.empty())
 						return result;
 				}
@@ -184,7 +184,8 @@ static std::string ResolveCaseInsensitiveImpl(const wxString& currentDir, const 
 	return {};
 }
 
-std::string LeveledListData::ResolveCaseInsensitive(const std::string& baseDir, const std::string& relativePath) {
+// Splits a relative path into its components and resolves them below baseDir.
+static std::string ResolveCaseInsensitivePath(const std::string& baseDir, const std::string& relativePath, bool folder) {
 	if (baseDir.empty() || relativePath.empty())
 		return {};
 
@@ -206,7 +207,15 @@ std::string LeveledListData::ResolveCaseInsensitive(const std::string& baseDir, 
 	if (!base.EndsWith("/") && !base.EndsWith("\\"))
 		base += "/";
 
-	return ResolveCaseInsensitiveImpl(base, components, 0);
+	return ResolveCaseInsensitiveImpl(base, components, 0, folder);
+}
+
+std::string LeveledListData::ResolveCaseInsensitive(const std::string& baseDir, const std::string& relativePath) {
+	return ResolveCaseInsensitivePath(baseDir, relativePath, false);
+}
+
+std::string LeveledListData::ResolveCaseInsensitiveFolder(const std::string& baseDir, const std::string& relativePath) {
+	return ResolveCaseInsensitivePath(baseDir, relativePath, true);
 }
 
 // ---------------------------------------------------------------------------

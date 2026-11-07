@@ -274,6 +274,8 @@ public:
 	/// Case-insensitive file resolution for Linux.
 	/// Walks path components from baseDir and finds case-insensitive matches on disk.
 	static std::string ResolveCaseInsensitive(const std::string& baseDir, const std::string& relativePath);
+	/// The same for a folder: the folder's path on disk; empty if there is none.
+	static std::string ResolveCaseInsensitiveFolder(const std::string& baseDir, const std::string& relativePath);
 
 	/// Read a game data file by data-relative path: loose file first (case-insensitive),
 	/// then BSA/BA2 archives. Returns false if the file exists in neither.
