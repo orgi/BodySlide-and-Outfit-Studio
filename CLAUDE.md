@@ -12,10 +12,11 @@ NEVER reference or hard-code any local file path. Neither in the code nor in any
 
 * `./run-bodyslide.sh` — canonical build: configures CMake into `Release/` (`-DCMAKE_BUILD_TYPE=Release`), builds all targets, copies `res/` and the `OutfitStudio` binary into the BodySlide data dir, then launches `Release/BodySlide`.
 * `./run-llview.sh` — same build, then launches the standalone `Release/LeveledListViewer`.
+* Both scripts end by starting the GUI in the foreground and don't return until its window is closed, so run them in the background and judge the build by the CMake/make output. With `set -eu`, a failed build exits before the launch.
 * Build only (no launch): `cmake --build Release -j` (or `make -C Release <target>` for one of `BodySlide`, `OutfitStudio`, `LeveledListViewer`).
 * Don't use the `build/` or `build-mingw/` folders for verification; use `Release/`.
 * There is no unit test suite. Verification means building and running the app, then checking the log file (see AGENTS.md → Logging; the install location is in `skyrim-paths.md`).
-* Dependencies (see `Readme-linux.txt`): wxWidgets ≥ 3.1.3, GLEW, OpenGL, FBX SDK (OutfitStudio only, at `../fbxsdk` relative to the repo). Bullet is built from `lib/bullet3` with FSMP's patch (`src/fsmp/fsmp.cmake`, needs CMake ≥ 3.25), not taken from the system. Optional: CBPC's source archive (Nexus mod 21224) unpacked into `lib/CBPC` (ignored by git, its license doesn't allow uploading it); without it the previewer is built without CBPC. At runtime the executables need `res/` (XRC layouts, icons) next to them or reachable via `WX_BODYSLIDE_DATA_DIR` / `WX_OUTFITSTUDIO_DATA_DIR`.
+* Dependencies (see `Readme-linux.txt`): wxWidgets ≥ 3.1.3, GLEW, OpenGL, FBX SDK (OutfitStudio only, at `../fbxsdk` relative to the repo). Bullet is built from `lib/bullet3` with FSMP's patch (`src/fsmp/fsmp.cmake`, needs CMake ≥ 3.25), not taken from the system. Optional: CBPC's source archive (Nexus mod 21224) unpacked into `lib/CBPC` (ignored by git, its license doesn't allow uploading it); without it the previewer is built without CBPC. Only `lib/nifly` is registered in `.gitmodules`: `lib/bullet3` and `lib/hdtSMP64` are gitlinks without an entry, so `git submodule` commands fail on them ("no submodule mapping found"). Check them out by hand at the recorded commits; `src/components/agents.md` says which Bullet version FSMP needs. At runtime the executables need `res/` (XRC layouts, icons) next to them or reachable via `WX_BODYSLIDE_DATA_DIR` / `WX_OUTFITSTUDIO_DATA_DIR`.
 
 ## Architecture
 
@@ -39,8 +40,24 @@ Other layers: `src/render/` (GL surface, shaders, materials), `src/files/` (TRI,
 
 ## Conventions & gotchas
 
-* Code style is in `.clang-format` (tabs, `{` on the same line). When touching upstream files, match the local style exactly and keep diffs minimal (see AGENTS.md).
+* Code style is in `.clang-format` (tabs, `{` on the same line). `CONTRIBUTING.md` asks for spaces, but `.clang-format` and all the code, upstream and fork, use tabs; follow the code. When touching upstream files, match the local style exactly and keep diffs minimal (see AGENTS.md).
+* The language level is C++17 (`CMAKE_CXX_STANDARD` and every `.vcxproj`). Only the `fsmp` target (FSMP's sources plus `src/fsmp/*.cpp`) is compiled as C++23. `FsmpScene.h` is included by C++17 code, so it must stay C++17.
+* Errors go to the log through wx logging (`wxLogError` / `wxLogWarning` / `wxLogMessage`), which `src/utils/Log.*` sends to the log files named in AGENTS.md. The status bar alone isn't enough.
 * New source files must be added to the right source list in `CMakeLists.txt`. The Windows `.vcxproj`/`.filters` files are maintained separately: `LeveledListViewer.vcxproj` contains the fork's components but `BodySlide.vcxproj` currently does not, so Windows builds of BodySlide need those files added. Neither project builds FSMP and its patched Bullet (`src/fsmp/fsmp.cmake`) or CBPC (`src/cbpc/cbpc.cmake`); use CMake for that.
 * Game file lookups must be case-insensitive. Linux filesystems are case-sensitive, but game data and plugins assume Windows semantics.
 * A PostToolUse hook (`.claude/hooks/check-local-refs.sh`) rejects edits that add absolute local paths or non-vanilla plugin names to source/doc files.
 * Each module's behavioral rules live in `docs/*.md`. When the user asks for a new feature or a strategy change, update the matching doc.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on the fork `orgi/BodySlide-and-Outfit-Studio` via `gh`, never upstream. Issues are public. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default label names: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created when first needed. See `docs/agents/domain.md`.
