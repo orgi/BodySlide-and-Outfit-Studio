@@ -17,7 +17,7 @@
 
 namespace esp {
 
-/// True if VisitFormIds() knows the layout of records of this type.
+/// True if VisitFormIds() knows the layout of records of this type (TXST, ARMA, ARMO, OTFT, NPC_).
 bool KnowsFormIds(const std::string& recordType);
 
 /// Calls `visit` for each non-null FormID a record of a type KnowsFormIds()
@@ -64,7 +64,8 @@ public:
 	/// A new FormID of the plugin's own. 0 with `error` set if a light plugin has no free id left.
 	uint32_t NewFormId(std::string& error);
 
-	/// Writes the plugin to `path`, through a temporary file next to it.
+	/// Writes the plugin to `path`, through a temporary file next to it; a
+	/// file with more than one hard link is overwritten in place.
 	bool Save(const std::string& path, std::string& error);
 
 private:

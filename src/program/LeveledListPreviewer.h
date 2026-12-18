@@ -131,18 +131,26 @@ class LeveledListPreviewer : public wxFrame {
 	wxTextCtrl* headCtrl = nullptr;		   // NPC head selector (with autocomplete)
 	wxComboBox* presetCombo = nullptr;	   // BodySlide preset selector
 	wxCheckBox* highWeightCheck = nullptr; // high (_1) vs low (_0) weight
-	// Outfit tree (Outfits tab). Top-level nodes are LVLI/OTFT outfits; each
-	// expands lazily into a variant gate tree mirroring the leveled-list
-	// hierarchy of that outfit.
+	// The selection boxes, stacked: NPCs | (Outfits | Wigs).
+	wxSplitterWindow* listSplitter_ = nullptr;
+	wxSplitterWindow* listSplitter2_ = nullptr;
+	// Outfits box: a "(Default outfit)" node, then the LVLI/OTFT outfits by
+	// plugin; the selected outfit expands into a variant gate tree mirroring
+	// the leveled-list hierarchy of that outfit.
 	wxTreeCtrl* outfitList = nullptr;
-	// NPC mode (second notebook tab). The NPC tree is sorted by displayName
-	// and lets the user pick any NPC; each NPC node expands into the variant
-	// gate tree for that NPC's default outfit (DOFT). The selected NPC's
-	// default outfit is rendered alongside the NPC's body / head.
-	wxNotebook* viewNotebook = nullptr;
+	// NPCs box, sorted by displayName.
 	wxTreeCtrl* npcList = nullptr;
 	wxSearchCtrl* npcSearchCtrl = nullptr;
 	wxButton* bodyTexturesBtn_ = nullptr;
+	// Wigs box: "(Default wig)", "(No wig)", the wigs and the wig lists (a list
+	// expands into its wigs).
+	wxSearchCtrl* wigSearchCtrl_ = nullptr;
+	wxTreeCtrl* wigList_ = nullptr;
+	// Saves the shown outfit and wig as the default outfit of the NPC (or of all listed NPCs).
+	wxButton* saveOutfitBtn_ = nullptr;
+	wxCheckBox* saveAllListedCheck_ = nullptr;
+	wxChoice* npcPluginChoice_ = nullptr;		 // filter: the plugin that defines the NPCs
+	std::vector<std::string> npcPluginChoices_; // plugin per choice item; empty = all plugins
 	wxCheckBox* npcHumanoidOnlyCheck = nullptr;
 	wxCheckBox* npcFemaleOnlyCheck = nullptr;
 	std::vector<size_t> filteredNpcIndices; // indices into data.GetNPCs()
@@ -182,6 +190,12 @@ class LeveledListPreviewer : public wxFrame {
 	bool hasNpcSkinTextures = false;
 	// Texture sets the body texture editor previews on the current NPC instead of its own.
 	std::optional<lldata::LeveledListData::BodyPartTextures> skinPreview_;
+	// Head textures the body texture editor previews: texture path as a TXST stores it, in lower case → new path.
+	std::map<std::string, std::string> headPreview_;
+	// The outfit the Outfits box selects; null: the NPC's default outfit.
+	const lldata::OutfitEntry* selectedOutfit_ = nullptr;
+	// While the lists are filled after loading, selecting in them only sets the selection.
+	bool restoringSelection_ = false;
 	// Body shape → its shader has Model_Space_Normals.
 	std::unordered_map<std::string, bool> bodyShapeModelSpace_;
 	// The actor sex the outfit's pieces were loaded for (ShowsMaleActor()).
@@ -252,38 +266,37 @@ class LeveledListPreviewer : public wxFrame {
 	// covers them right now (ApplyRaceBodyPartVisibility).
 	std::set<std::string> headHairShapes_;
 	std::unordered_map<std::string, bool> hairShapeCovered_;
-	// The meshes of the loaded wigs: those of the current outfit and the one below.
+	// The meshes of the loaded hair pieces (wigs among them): the current outfit's and the wig layer's.
 	std::set<std::string> wigShapes_;
-	// The wig of the NPC's default outfit, worn with another outfit (LoadNpcWig).
+	// The wig layer: a wig the NPC wears besides the outfit on display (LoadNpcWig).
 	std::vector<std::string> npcWigShapeNames_;	   // all of its meshes
 	std::vector<std::string> npcWigDisplayShapes_; // its meshes without the hidden helper shapes
 	std::set<int> npcWigSlots_;					   // biped slots of its ARMO
 	bool npcWigCovered_ = false;				   // a shown outfit shape uses one of these slots
-	// The wigs the selected NPC's default outfit offers (UpdateNpcWigOptions):
-	// the wigs of one Use Any gate, or one wig outside of gates.
+	// The wig the Wigs box chooses for the NPC, remembered per NPC: its default
+	// wig, no wig, or a wig or wig list, which replaces the wigs of the outfit
+	// on display.
+	enum class WigMode { Default, None, Chosen };
+	WigMode npcWigMode_ = WigMode::Default;
+	lldata::FormId npcWigRecord_ = 0;					// Chosen: the wig ARMO or the wig list LVLI
+	lldata::FormId npcWigShown_ = 0;					// Chosen: the wig ARMO shown (of a list: one of its armors)
+	std::optional<lldata::OutfitEntry> npcWigSource_; // Chosen: an outfit of npcWigShown_, the layer's pieces
+	// The wig of the NPC's default outfit (UpdateNpcDefaultWig): the first wig
+	// on the first variant of each gate, worn with other outfits (WigMode::Default).
 	struct WigOption {
 		lldata::FormId formId = 0; // the wig's ARMO
 		std::string label;
 		std::vector<std::pair<int, int>> path; // its Use Any path in the default outfit
 	};
-	std::vector<WigOption> npcWigOptions_;
-	int npcWigChoice_ = -1;							  // index into npcWigOptions_, -1: no wig
-	const lldata::OutfitEntry* npcDefaultOutfit_ = nullptr; // the outfit the options come from
-	lldata::NpcKey npcWigOptionsNpc_;				  // the NPC the options were made for
-	bool npcWigOptionsDirty_ = true;				  // plugin data changed since
-	std::unordered_map<std::string, bool> wigModelCache_; // NIF path → IsWigModel
-	// The entries of the wig choice (RefreshWigChoice): the wigs of the Use
-	// Any gate of the outfit on display that shows a wig, else npcWigOptions_.
-	struct WigEntry {
-		lldata::FormId formId = 0;
-		std::string label;
-		int groupId = -1; // the outfit's gate, -1 for an entry of npcWigOptions_
-		int variantIdx = -1;
-	};
-	std::vector<WigEntry> wigChoiceEntries_;
-	lldata::FormId shownWig_ = 0; // the wig a variant of the outfit on display shows, 0: none
-	bool applyingNpcWig_ = false; // variants change for the remembered wig, not by the user
-	wxChoice* wigChoice_ = nullptr;
+	std::optional<WigOption> npcDefaultWig_;
+	const lldata::OutfitEntry* npcDefaultOutfit_ = nullptr; // the NPC's default outfit
+	lldata::NpcKey npcDefaultWigNpc_;						// the NPC npcDefaultWig_ was found for
+	bool npcDefaultWigDirty_ = true;						// plugin data changed since
+	std::unordered_map<std::string, float> hairShareCache_;		 // NIF path → HairTintShare
+	std::unordered_map<lldata::FormId, float> armoHairShareCache_; // ARMO → ArmoHairShare
+	// The wigs and wig lists of the Wigs box (RefreshWigList), found once per load.
+	std::vector<lldata::LeveledListData::RecordChoice> wigChoices_;
+	bool wigChoicesDirty_ = true;
 
 	// Body slots declared by the current outfit's ARMO records (e.g. 32=body, 33=hands, 37=feet).
 	// Used post-load to delete default body shapes whose slots are fully claimed by the outfit.
@@ -313,6 +326,7 @@ public:
 	// Menu / toolbar actions
 	void OnLoadESP(wxCommandEvent& event);
 	void OnLoadLoadOrder(wxCommandEvent& event);
+	void OnOutputMod(wxCommandEvent& event);
 	void OnReloadESP(wxCommandEvent& event);
 	void OnFileChanged(wxFileSystemWatcherEvent& event);
 
@@ -326,7 +340,9 @@ public:
 	void OnNpcSearchChanged(wxCommandEvent& event);
 	void OnNpcSelected(wxTreeEvent& event);
 	void OnBodyTextures(wxCommandEvent& event);
-	void OnViewTabChanged(wxBookCtrlEvent& event);
+	void OnSaveOutfit(wxCommandEvent& event);
+	void OnWigSelected(wxTreeEvent& event);
+	void OnWigSearchChanged(wxCommandEvent& event);
 
 	// Head NPC and preset events
 	void OnHeadEntered(wxCommandEvent& event);
@@ -384,50 +400,61 @@ private:
 	const std::string& PieceNif(const lldata::OutfitPiece& piece) const;
 	const std::vector<lldata::TextureOverride>& PieceTextureOverrides(const lldata::OutfitPiece& piece) const;
 	void UpdateBodyTexturesButton();
+	// Fills the NPC plugin filter with the plugins that define NPCs.
+	void RefreshNpcPluginChoice();
+	// Shows headPreview_'s textures on a head shape with the FaceTint shader.
+	void ApplyHeadTexturePreview(const std::string& meshName);
+	// The Data folder with a trailing separator.
+	std::string DataPath() const;
 	void RefreshOutfitList();
 	void RefreshNpcList();
-	// Apply an NPC's head + body skin + (optionally) default outfit. Shared
-	// between OnNpcSelected and OnHeadEntered; the legacy head-selector path
-	// passes loadDefaultOutfit=false because in Outfit mode the outfit is
-	// driven by the outfit list, not by the NPC.
-	void SelectNpc(const lldata::NPCEntry& npc, bool loadDefaultOutfit);
+	// Applies an NPC's head + body skin, takes its remembered wig into the
+	// Wigs box and, with `showOutfit`, shows the outfit selection on it
+	// (ShowOutfitSelection). Shared between OnNpcSelected and OnHeadEntered.
+	void SelectNpc(const lldata::NPCEntry& npc, bool showOutfit);
+	// Shows the outfit the Outfits box selects (the NPC's default outfit for
+	// "(Default outfit)") with the wig the Wigs box chooses.
+	void ShowOutfitSelection();
+	// Removes the outfit on display (and the wig layer).
+	void ClearOutfitMeshes();
 	void LoadOutfitMeshes(const lldata::OutfitEntry& outfit);
 	bool AddNifShapeTextures(nifly::NifFile* nif, const std::string& shapeName, const std::vector<lldata::TextureOverride>* overrides = nullptr, const std::string& meshName = {});
 	bool LoadNifFromPath(const std::string& relativePath, const std::string& prefix = "", int sourceSlot = 0);
 	void LoadBodyMeshes();
 	void LoadHeadMesh(const lldata::NPCEntry& npc);
 	void ClearHeadMeshes();
-	// Loads the chosen wig of the selected NPC's default outfit for the
-	// outfit on display, replacing the wig loaded before. Nothing is loaded
-	// while the default outfit itself is on display: it shows its own wig,
-	// the chosen one if it comes from a Use Any gate.
+	// Loads the wig layer for the outfit on display, replacing the one loaded
+	// before: the chosen wig (WigMode::Chosen), or the wig of the NPC's
+	// default outfit (WigMode::Default) while another outfit is on display.
 	void LoadNpcWig();
 	void ClearNpcWig();
-	// Finds the wigs the selected NPC's default outfit offers and the one the
-	// NPC wears with other outfits (CarriedWigIndex). Does nothing while the
-	// NPC and the plugin data stay the same.
-	void UpdateNpcWigOptions();
-	// The wig remembered for the selected NPC (RecordKeyText), empty if none.
-	std::string RememberedNpcWig() const;
-	// Index into npcWigOptions_ of the wig worn with other outfits: the
-	// remembered one, else the one on the first variant of its gate; -1: none.
-	int CarriedWigIndex() const;
-	// IsWigModel for a piece, read from its NIF (cached by path).
+	// Finds the wig of the selected NPC's default outfit (npcDefaultWig_).
+	// Does nothing while the NPC and the plugin data stay the same.
+	void UpdateNpcDefaultWig();
+	// A piece's model for the shown actor, or a given model of it, is a wig:
+	// its Hair Tint shapes hold kWigHairShare of its shaded vertices.
 	bool IsWigPiece(const lldata::OutfitPiece& piece);
-	// The first reachable Use Any gate of the outfit on display (not the NPC's
-	// default outfit) whose active variant is a wig, -1 if there is none, and
-	// the wigs among its variants for the NPC's race.
-	int FindOutfitWigGate();
-	std::vector<WigEntry> OutfitGateWigs(int groupId);
-	// Activates the variant of the NPC's wig: in the NPC's default outfit the
-	// carried wig's; in another outfit's wig gate the remembered wig's (else
-	// the carried wig's), if the gate offers it, otherwise its first variant.
-	void ApplyNpcWigChoiceToVariants();
-	// Remembers a wig the user activated in a wig gate's variant tree and
-	// refreshes the wig choice.
-	void SyncNpcWigChoiceFromVariants();
-	void RefreshWigChoice();
-	void OnWigChosen(wxCommandEvent& event);
+	bool IsWigModelAt(const lldata::OutfitPiece& piece, const std::string& nifPath);
+	// HairTintShare of a model of a piece on the hair slots only (0 for
+	// other pieces), read from its NIF (cached by path).
+	float ModelHairShare(const lldata::OutfitPiece& piece, const std::string& nifPath);
+	// The largest ModelHairShare of an ARMO's models for female or male actors.
+	float ArmoHairShare(lldata::FormId armo);
+	// An ARMO with a wig model; an item that is such an ARMO or a leveled
+	// list whose armors all are (HairSlotListArmors()). With `hairPieces`,
+	// models with any Hair Tint shapes count too.
+	bool IsWigArmo(lldata::FormId armo);
+	bool IsWigItem(lldata::FormId item, bool hairPieces);
+	// Finds the wigs and wig lists of the load order (wigChoices_) once per load.
+	void EnsureWigChoices();
+	// Fills the Wigs box (wigChoices_, filtered by its search) and selects
+	// the entry of the NPC's wig (SelectWigListEntry).
+	void RefreshWigList();
+	void SelectWigListEntry();
+	// The wig remembered for the selected NPC → npcWigMode_ / npcWigRecord_ /
+	// npcWigShown_, and back.
+	void LoadRememberedNpcWig();
+	void SaveRememberedNpcWig();
 	// Indices into outfit.pieces of the pieces the selected NPC's race shows
 	// (the ARMA tier that fits the race, per ARMO).
 	std::set<size_t> SelectPiecesForNpcRace(const lldata::OutfitEntry& outfit);
@@ -537,10 +564,12 @@ private:
 		ID_NpcList,
 		ID_NpcSearch,
 		ID_BodyTextures,
+		ID_SaveOutfit,
+		ID_NpcPlugin,
 		ID_LoadOrder,
+		ID_OutputMod,
 		ID_NpcHumanoidOnly,
 		ID_NpcFemaleOnly,
-		ID_ViewNotebook,
 	};
 };
 

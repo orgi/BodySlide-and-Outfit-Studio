@@ -43,24 +43,29 @@ static bool OnlyHairSlots(const std::vector<int>& slots) {
 	return !slots.empty() && std::all_of(slots.begin(), slots.end(), [](int slot) { return slot == 31 || slot == 41; });
 }
 
-// A piece counts as a wig if its ARMO only occupies the hair slots and every
-// shape of its model that has a shader has the Hair Tint shader. Shapes
-// without a shader (collision, helper shapes) don't count.
-static bool IsWigModel(const lldata::OutfitPiece& piece, NifFile& nif) {
-	if (!OnlyHairSlots(piece.bodySlots))
-		return false;
-	bool hasHair = false;
+// The share of the vertices of a model's shapes with a shader that are in
+// shapes with the Hair Tint shader; 0 without such shapes. Shapes without a
+// shader (collision, helper shapes) don't count.
+static float HairTintShare(NifFile& nif) {
+	size_t all = 0;
+	size_t hair = 0;
 	for (auto& shapeName : nif.GetShapeNames()) {
 		auto* shape = nif.FindBlockByName<NiShape>(shapeName);
 		NiShader* shader = shape ? nif.GetShader(shape) : nullptr;
 		if (!shader)
 			continue;
-		if (shader->bslspShaderType != BSLSP_HAIRTINT)
-			return false;
-		hasHair = true;
+		const size_t vertices = shape->GetNumVertices();
+		all += vertices;
+		if (shader->bslspShaderType == BSLSP_HAIRTINT)
+			hair += vertices;
 	}
-	return hasHair;
+	return all > 0 ? static_cast<float>(hair) / static_cast<float>(all) : 0.0f;
 }
+
+// A piece on the hair slots only (its ARMO's) is a hair piece if its model
+// has Hair Tint shapes, and a wig if they hold at least this share of its
+// shaded vertices.
+constexpr float kWigHairShare = 0.9f;
 
 // True if a Use Any path only goes through the first variant of its gates.
 static bool IsFirstVariantPath(const std::vector<std::pair<int, int>>& path) {
@@ -76,15 +81,20 @@ static bool IsFirstVariantPath(const std::vector<std::pair<int, int>>& path) {
 //   kind == Group        → variant gate-group node. Only `groupId` is set.
 //   kind == Variant      → variant slot node. `groupId` and `variantIdx` set.
 //   `unavailable` true   → render greyed-out + serve a tooltip explaining why.
+//   kind == DefaultOutfit → the Outfits box's "(Default outfit)" node.
+//   kind == Wig*         → Wigs box entries; `formId` is the wig ARMO or the
+//                          wig list LVLI, `listFormId` a list wig's list.
 class LLTreeItemData : public wxTreeItemData {
 public:
-	enum class Kind { Outfit, Npc, Group, Variant, Plugin };
+	enum class Kind { Outfit, Npc, Group, Variant, Plugin, DefaultOutfit, WigDefault, WigNone, Wig, WigList, WigListWig };
 	Kind kind = Kind::Outfit;
 	int topIndex = -1;
 	int groupId = -1;
 	int variantIdx = -1;
 	bool unavailable = false;
 	std::string tooltip;
+	lldata::FormId formId = 0;
+	lldata::FormId listFormId = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -95,8 +105,10 @@ wxBEGIN_EVENT_TABLE(LeveledListPreviewer, wxFrame)
 	EVT_CLOSE(LeveledListPreviewer::OnClose)
 	EVT_MENU(LeveledListPreviewer::ID_LoadESP, LeveledListPreviewer::OnLoadESP)
 	EVT_MENU(LeveledListPreviewer::ID_LoadOrder, LeveledListPreviewer::OnLoadLoadOrder)
+	EVT_MENU(LeveledListPreviewer::ID_OutputMod, LeveledListPreviewer::OnOutputMod)
 	EVT_MENU(LeveledListPreviewer::ID_ReloadESP, LeveledListPreviewer::OnReloadESP)
 	EVT_MENU(LeveledListPreviewer::ID_BodyTextures, LeveledListPreviewer::OnBodyTextures)
+	EVT_MENU(LeveledListPreviewer::ID_SaveOutfit, LeveledListPreviewer::OnSaveOutfit)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleUntextured, LeveledListPreviewer::OnToggleUntextured)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleBody, LeveledListPreviewer::OnToggleBody)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleWireframe, LeveledListPreviewer::OnToggleWireframe)
@@ -126,10 +138,13 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	fileMenu->Append(ID_LoadESP, _("&Open ESP...\tCtrl+O"), _("Show a generated leveled list ESP on top of the active load order"));
 	fileMenu->Append(ID_LoadOrder, _("&Load Order Only\tCtrl+L"), _("Show the active load order without an ESP on top"));
 	fileMenu->Append(ID_ReloadESP, _("&Reload\tCtrl+R"), _("Load the load order (and the ESP on top) again"));
+	fileMenu->AppendSeparator();
+	fileMenu->Append(ID_OutputMod, _("Output &Mod..."), _("The folder (installed as a mod) and plugin everything the editor creates goes into"));
 	menuBar->Append(fileMenu, _("&File"));
 
 	wxMenu* editMenu = new wxMenu();
-	editMenu->Append(ID_BodyTextures, _("NPC &Body Textures...\tCtrl+T"), _("Change the body textures of the selected NPC and store them in a plugin"));
+	editMenu->Append(ID_BodyTextures, _("NPC &Body Textures...\tCtrl+T"), _("Change the body and head textures of the selected NPC and store them in the output mod"));
+	editMenu->Append(ID_SaveOutfit, _("&Save as Default Outfit\tCtrl+E"), _("Give the selected NPC, or all listed NPCs, the shown outfit with the chosen wig as their default outfit, saved into the output mod"));
 	menuBar->Append(editMenu, _("&Edit"));
 
 	wxMenu* viewMenu = new wxMenu();
@@ -174,16 +189,6 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	highWeightCheck->SetToolTip(_("High weight (_1) when checked, low weight (_0) when unchecked"));
 	presetSizer->Add(highWeightCheck, 0, wxALIGN_CENTER_VERTICAL);
 	leftSizer->Add(presetSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
-
-	// The wig of the NPC's default outfit, chosen from its leveled list
-	wxBoxSizer* wigSizer = new wxBoxSizer(wxHORIZONTAL);
-	wigSizer->Add(new wxStaticText(leftPanel, wxID_ANY, _("Wig:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
-	wigChoice_ = new wxChoice(leftPanel, wxID_ANY);
-	wigChoice_->SetToolTip(_("The wig the NPC wears from its default outfit, also with other outfits; remembered per NPC"));
-	wigChoice_->Bind(wxEVT_CHOICE, &LeveledListPreviewer::OnWigChosen, this);
-	wigChoice_->Disable();
-	wigSizer->Add(wigChoice_, 1);
-	leftSizer->Add(wigSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
 	// SMP physics toggle
 	wxBoxSizer* smpSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -238,71 +243,64 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	sunSizer->Add(facingChoice_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5);
 	leftSizer->Add(sunSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
-	// Notebook: tab 0 = Outfits (LVLI/OTFT from the loaded ESP), tab 1 = NPCs.
-	// Each tab owns its own list, search box and filters.
-	viewNotebook = new wxNotebook(leftPanel, ID_ViewNotebook);
+	// The selection boxes, stacked with dividers that can be dragged:
+	// NPCs | (Outfits | Wigs). Selecting in one shows the result at once.
+	listSplitter_ = new wxSplitterWindow(leftPanel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_3D | wxSP_LIVE_UPDATE);
+	listSplitter_->SetMinimumPaneSize(80);
+	listSplitter_->SetSashGravity(0.33);
+	wxPanel* npcsBox = new wxPanel(listSplitter_);
+	listSplitter2_ = new wxSplitterWindow(listSplitter_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_3D | wxSP_LIVE_UPDATE);
+	listSplitter2_->SetMinimumPaneSize(80);
+	listSplitter2_->SetSashGravity(0.5);
+	wxPanel* outfitsBox = new wxPanel(listSplitter2_);
+	wxPanel* wigsBox = new wxPanel(listSplitter2_);
+	auto boxTitle = [](wxWindow* parent, const wxString& text) {
+		wxStaticText* title = new wxStaticText(parent, wxID_ANY, text);
+		wxFont font = title->GetFont();
+		font.SetWeight(wxFONTWEIGHT_BOLD);
+		title->SetFont(font);
+		return title;
+	};
 
-	// --- Outfits tab ---
-	wxPanel* outfitsTab = new wxPanel(viewNotebook);
-	wxBoxSizer* outfitsSizer = new wxBoxSizer(wxVERTICAL);
-
-	searchCtrl = new wxSearchCtrl(outfitsTab, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
-	searchCtrl->SetDescriptiveText(_("Search outfits..."));
-	searchCtrl->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, &LeveledListPreviewer::OnSearchChanged, this);
-	searchCtrl->Bind(wxEVT_TEXT, &LeveledListPreviewer::OnSearchChanged, this);
-	outfitsSizer->Add(searchCtrl, 0, wxEXPAND | wxALL, 5);
-
-	wxBoxSizer* levelSizer = new wxBoxSizer(wxHORIZONTAL);
-	levelSizer->Add(new wxStaticText(outfitsTab, wxID_ANY, _("Level:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
-	levelMinSpin = new wxSpinCtrl(outfitsTab, wxID_ANY, "1", wxDefaultPosition, wxSize(60, -1), wxSP_ARROW_KEYS, 1, 100, 1);
-	levelMaxSpin = new wxSpinCtrl(outfitsTab, wxID_ANY, "100", wxDefaultPosition, wxSize(60, -1), wxSP_ARROW_KEYS, 1, 100, 100);
-	levelSizer->Add(levelMinSpin, 0, wxRIGHT, 5);
-	levelSizer->Add(new wxStaticText(outfitsTab, wxID_ANY, _("-")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
-	levelSizer->Add(levelMaxSpin, 0);
-	levelMinSpin->Bind(wxEVT_SPINCTRL, &LeveledListPreviewer::OnLevelChanged, this);
-	levelMaxSpin->Bind(wxEVT_SPINCTRL, &LeveledListPreviewer::OnLevelChanged, this);
-	outfitsSizer->Add(levelSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
-
-	outfitList = new wxTreeCtrl(outfitsTab, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
-	outfitList->AddRoot(wxT("outfits-root"));
-	outfitList->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnOutfitSelected, this);
-	outfitList->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
-	outfitsSizer->Add(outfitList, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
-
-	outfitsTab->SetSizer(outfitsSizer);
-	viewNotebook->AddPage(outfitsTab, _("Outfits"));
-
-	// --- NPCs tab ---
-	wxPanel* npcsTab = new wxPanel(viewNotebook);
+	// --- NPCs box ---
 	wxBoxSizer* npcsSizer = new wxBoxSizer(wxVERTICAL);
-
-	npcSearchCtrl = new wxSearchCtrl(npcsTab, ID_NpcSearch, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+	wxBoxSizer* npcsHeader = new wxBoxSizer(wxHORIZONTAL);
+	npcsHeader->Add(boxTitle(npcsBox, _("NPCs")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	npcSearchCtrl = new wxSearchCtrl(npcsBox, ID_NpcSearch, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
 	npcSearchCtrl->SetDescriptiveText(_("Search NPCs..."));
 	npcSearchCtrl->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, &LeveledListPreviewer::OnNpcSearchChanged, this);
 	npcSearchCtrl->Bind(wxEVT_TEXT, &LeveledListPreviewer::OnNpcSearchChanged, this);
-	npcsSizer->Add(npcSearchCtrl, 0, wxEXPAND | wxALL, 5);
+	npcsHeader->Add(npcSearchCtrl, 1, wxALIGN_CENTER_VERTICAL);
+	npcsSizer->Add(npcsHeader, 0, wxEXPAND | wxALL, 5);
 
-	bodyTexturesBtn_ = new wxButton(npcsTab, ID_BodyTextures, _("Body Textures..."));
-	bodyTexturesBtn_->SetToolTip(_("Change the body textures of the selected NPC and store them in a plugin"));
-	bodyTexturesBtn_->Bind(wxEVT_BUTTON, &LeveledListPreviewer::OnBodyTextures, this);
-	bodyTexturesBtn_->Disable();
-	npcsSizer->Add(bodyTexturesBtn_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	// Filter: the plugin that defines the NPCs
+	wxBoxSizer* npcPluginSizer = new wxBoxSizer(wxHORIZONTAL);
+	npcPluginSizer->Add(new wxStaticText(npcsBox, wxID_ANY, _("Plugin:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	npcPluginChoice_ = new wxChoice(npcsBox, ID_NpcPlugin);
+	npcPluginChoice_->SetToolTip(_("Only list the NPCs a plugin defines (with the number of NPCs it defines)"));
+	npcPluginChoice_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) {
+		const int selection = npcPluginChoice_->GetSelection();
+		Config.SetValue("LLPreviewer/NpcPlugin", selection > 0 ? npcPluginChoices_[selection] : std::string());
+		RefreshNpcList();
+	});
+	npcPluginSizer->Add(npcPluginChoice_, 1, wxALIGN_CENTER_VERTICAL);
+	npcsSizer->Add(npcPluginSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
+	wxBoxSizer* npcFilterSizer = new wxBoxSizer(wxHORIZONTAL);
 	// Humanoid-only filter — hides creatures (Ice Wraith, Wolf, Dragon, etc.).
 	// A race counts as humanoid when its effective armor-race set includes
 	// DefaultRace (0x19), i.e. it can wear DefaultRace-targeted ARMA worn meshes.
-	npcHumanoidOnlyCheck = new wxCheckBox(npcsTab, ID_NpcHumanoidOnly, _("Humanoid NPCs only"));
+	npcHumanoidOnlyCheck = new wxCheckBox(npcsBox, ID_NpcHumanoidOnly, _("Humanoid only"));
 	npcHumanoidOnlyCheck->SetToolTip(_("Hide creatures (Ice Wraith, Wolf, Dragon, etc.) and only list NPCs whose race shares humanoid armor compatibility with DefaultRace."));
 	npcHumanoidOnlyCheck->SetValue(Config.GetIntValue("LLPreviewer/NpcHumanoidOnly") != 0);
 	npcHumanoidOnlyCheck->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
 		Config.SetValue("LLPreviewer/NpcHumanoidOnly", npcHumanoidOnlyCheck->GetValue() ? 1 : 0);
 		RefreshNpcList();
 	});
-	npcsSizer->Add(npcHumanoidOnlyCheck, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
-
+	npcFilterSizer->Add(npcHumanoidOnlyCheck, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
 	// Female-only filter — gated on the NPC's ACBS female flag; checking this
 	// hides every male NPC.
-	npcFemaleOnlyCheck = new wxCheckBox(npcsTab, ID_NpcFemaleOnly, _("Female NPCs only"));
+	npcFemaleOnlyCheck = new wxCheckBox(npcsBox, ID_NpcFemaleOnly, _("Female only"));
 	npcFemaleOnlyCheck->SetToolTip(
 		_("Hide male NPCs (ACBS female flag = 0). Male NPCs are shown with the male models and textures of their skin and outfit."));
 	npcFemaleOnlyCheck->SetValue(Config.GetIntValue("LLPreviewer/NpcFemaleOnly") != 0);
@@ -310,28 +308,81 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 		Config.SetValue("LLPreviewer/NpcFemaleOnly", npcFemaleOnlyCheck->GetValue() ? 1 : 0);
 		RefreshNpcList();
 	});
-	npcsSizer->Add(npcFemaleOnlyCheck, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	npcFilterSizer->Add(npcFemaleOnlyCheck, 0, wxALIGN_CENTER_VERTICAL);
+	npcFilterSizer->AddStretchSpacer();
+	bodyTexturesBtn_ = new wxButton(npcsBox, ID_BodyTextures, _("Body Textures..."));
+	bodyTexturesBtn_->SetToolTip(_("Change the body and head textures of the selected NPC and store them in the output mod"));
+	bodyTexturesBtn_->Bind(wxEVT_BUTTON, &LeveledListPreviewer::OnBodyTextures, this);
+	bodyTexturesBtn_->Disable();
+	npcFilterSizer->Add(bodyTexturesBtn_, 0, wxALIGN_CENTER_VERTICAL);
+	npcsSizer->Add(npcFilterSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 
-	npcList = new wxTreeCtrl(npcsTab, ID_NpcList, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
+	npcList = new wxTreeCtrl(npcsBox, ID_NpcList, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
 	npcList->AddRoot(wxT("npcs-root"));
 	npcList->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnNpcSelected, this);
 	npcList->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
 	npcsSizer->Add(npcList, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	npcsBox->SetSizer(npcsSizer);
 
-	npcsTab->SetSizer(npcsSizer);
-	viewNotebook->AddPage(npcsTab, _("NPCs"));
+	// --- Outfits box (LVLI/OTFT from the load order and the ESP on top) ---
+	wxBoxSizer* outfitsSizer = new wxBoxSizer(wxVERTICAL);
+	wxBoxSizer* outfitsHeader = new wxBoxSizer(wxHORIZONTAL);
+	outfitsHeader->Add(boxTitle(outfitsBox, _("Outfits")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	searchCtrl = new wxSearchCtrl(outfitsBox, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+	searchCtrl->SetDescriptiveText(_("Search outfits..."));
+	searchCtrl->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, &LeveledListPreviewer::OnSearchChanged, this);
+	searchCtrl->Bind(wxEVT_TEXT, &LeveledListPreviewer::OnSearchChanged, this);
+	outfitsHeader->Add(searchCtrl, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	outfitsHeader->Add(new wxStaticText(outfitsBox, wxID_ANY, _("Level:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	levelMinSpin = new wxSpinCtrl(outfitsBox, wxID_ANY, "1", wxDefaultPosition, wxSize(60, -1), wxSP_ARROW_KEYS, 1, 100, 1);
+	levelMaxSpin = new wxSpinCtrl(outfitsBox, wxID_ANY, "100", wxDefaultPosition, wxSize(60, -1), wxSP_ARROW_KEYS, 1, 100, 100);
+	outfitsHeader->Add(levelMinSpin, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	outfitsHeader->Add(new wxStaticText(outfitsBox, wxID_ANY, _("-")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	outfitsHeader->Add(levelMaxSpin, 0, wxALIGN_CENTER_VERTICAL);
+	levelMinSpin->Bind(wxEVT_SPINCTRL, &LeveledListPreviewer::OnLevelChanged, this);
+	levelMaxSpin->Bind(wxEVT_SPINCTRL, &LeveledListPreviewer::OnLevelChanged, this);
+	outfitsSizer->Add(outfitsHeader, 0, wxEXPAND | wxALL, 5);
 
-	viewNotebook->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, &LeveledListPreviewer::OnViewTabChanged, this);
+	outfitList = new wxTreeCtrl(outfitsBox, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
+	outfitList->AddRoot(wxT("outfits-root"));
+	outfitList->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnOutfitSelected, this);
+	outfitList->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
+	outfitsSizer->Add(outfitList, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	outfitsBox->SetSizer(outfitsSizer);
 
-	// Restore the last-active tab. Page 0 = Outfits, Page 1 = NPCs. Default to
-	// Outfits when no preference has been stored yet.
-	{
-		int storedTab = Config.GetIntValue("LLPreviewer/ActiveTab");
-		if (storedTab >= 0 && storedTab < static_cast<int>(viewNotebook->GetPageCount()))
-			viewNotebook->ChangeSelection(storedTab);
-	}
+	// --- Wigs box ---
+	wxBoxSizer* wigsSizer = new wxBoxSizer(wxVERTICAL);
+	wxBoxSizer* wigsHeader = new wxBoxSizer(wxHORIZONTAL);
+	wigsHeader->Add(boxTitle(wigsBox, _("Wigs")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	wigSearchCtrl_ = new wxSearchCtrl(wigsBox, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+	wigSearchCtrl_->SetDescriptiveText(_("Search wigs..."));
+	wigSearchCtrl_->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, &LeveledListPreviewer::OnWigSearchChanged, this);
+	wigSearchCtrl_->Bind(wxEVT_TEXT, &LeveledListPreviewer::OnWigSearchChanged, this);
+	wigsHeader->Add(wigSearchCtrl_, 1, wxALIGN_CENTER_VERTICAL);
+	wigsSizer->Add(wigsHeader, 0, wxEXPAND | wxALL, 5);
+	wigList_ = new wxTreeCtrl(wigsBox, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
+	wigList_->AddRoot(wxT("wigs-root"));
+	wigList_->SetToolTip(_("The wig the selected NPC wears, remembered per NPC; a chosen wig replaces the wigs of the shown outfit"));
+	wigList_->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnWigSelected, this);
+	wigList_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
+	wigsSizer->Add(wigList_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	wigsBox->SetSizer(wigsSizer);
 
-	leftSizer->Add(viewNotebook, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	listSplitter2_->SplitHorizontally(outfitsBox, wigsBox);
+	listSplitter_->SplitHorizontally(npcsBox, listSplitter2_);
+	leftSizer->Add(listSplitter_, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
+
+	// Saving the shown outfit and wig
+	wxBoxSizer* saveSizer = new wxBoxSizer(wxHORIZONTAL);
+	saveOutfitBtn_ = new wxButton(leftPanel, ID_SaveOutfit, _("Save as Default Outfit"));
+	saveOutfitBtn_->SetToolTip(_("Give the selected NPC the shown outfit with the chosen wig as its default outfit, saved into the output mod"));
+	saveOutfitBtn_->Bind(wxEVT_BUTTON, &LeveledListPreviewer::OnSaveOutfit, this);
+	saveOutfitBtn_->Disable();
+	saveSizer->Add(saveOutfitBtn_, 0, wxRIGHT, 10);
+	saveAllListedCheck_ = new wxCheckBox(leftPanel, wxID_ANY, _("For all listed NPCs"));
+	saveAllListedCheck_->SetToolTip(_("Give every NPC the NPCs box lists now (search and filters) the outfit; they share one outfit"));
+	saveSizer->Add(saveAllListedCheck_, 0, wxALIGN_CENTER_VERTICAL);
+	leftSizer->Add(saveSizer, 0, wxEXPAND | wxALL, 5);
 
 	leftPanel->SetSizer(leftSizer);
 
@@ -478,6 +529,12 @@ void LeveledListPreviewer::OnShown() {
 	}
 	UpdateActorMotion();
 
+	// The selection boxes' dividers where they were left
+	if (int pos = Config.GetIntValue("LLPreviewer/NpcBoxSash"); pos > 0 && listSplitter_)
+		listSplitter_->SetSashPosition(pos);
+	if (int pos = Config.GetIntValue("LLPreviewer/WigBoxSash"); pos > 0 && listSplitter2_)
+		listSplitter2_->SetSashPosition(pos);
+
 	// Load the load order, with the last ESP on top if the user wants it again
 	CallAfter([this]() {
 		const std::string lastFile = Config["LLPreviewer/LastESPFile"];
@@ -528,17 +585,20 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 
 	wxLogMessage("LoadESPFile: loading '%s'", filepath.c_str());
 
-	std::string baseGamePath = Config["GameDataPath"];
-	if (!baseGamePath.empty() && baseGamePath.back() != '/' && baseGamePath.back() != '\\')
-		baseGamePath += '/';
-	data.SetBaseDataPath(baseGamePath);
+	data.SetBaseDataPath(DataPath());
+	data.SetOutputMod(Config["LLPreviewer/OutputModFolder"], Config["LLPreviewer/OutputPlugin"], Config["LLPreviewer/OutputLight"] != "false");
 
 	wxBusyCursor wait;
 	// LoadESP / LoadLoadOrder replace the entries these point at.
 	currentOutfit = nullptr;
+	selectedOutfit_ = nullptr;
 	npcDefaultOutfit_ = nullptr;
-	npcWigOptionsDirty_ = true;
+	npcDefaultWigDirty_ = true;
+	npcWigSource_.reset();
+	armoHairShareCache_.clear();
+	wigChoicesDirty_ = true;
 	skinPreview_.reset();
+	headPreview_.clear();
 	if (filepath.empty() ? !data.LoadLoadOrder() : !data.LoadESP(filepath)) {
 		wxMessageBox(filepath.empty() ? _("Failed to load the load order.") : _("Failed to load ESP file."), _("Error"), wxICON_ERROR);
 		return;
@@ -589,47 +649,62 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 		SetStatusText(wxString::Format(_("Loaded the load order — %s"), data.GetLoadInfo()));
 	else
 		SetStatusText(wxString::Format(_("Loaded %s on top of the load order — %s"), data.GetFilename(), data.GetLoadInfo()));
+	// The lists, with the NPC, the outfit and the wig chosen last selected;
+	// they are shown together once all three are known.
+	restoringSelection_ = true;
 	RefreshOutfitList();
+	RefreshNpcPluginChoice();
 	RefreshNpcList();
-	UpdateBodyTexturesButton();
-
-	// Re-select the last outfit if one was persisted. Skip this when the NPC
-	// tab is the active one: RefreshNpcList already restored the NPC selection
-	// (which triggers SelectNpc → default-outfit render), and overlaying the
-	// last leveled-list outfit on top would clobber the NPC's chosen outfit.
+	LoadRememberedNpcWig();
+	RefreshWigList();
 	{
-		std::string lastOutfit = Config["LLPreviewer/LastOutfit"];
-		bool npcTabActive = viewNotebook && viewNotebook->GetSelection() == 1;
-		if (!lastOutfit.empty() && !npcTabActive) {
-			// Walk Plugin group nodes, then their child Outfit nodes, to find
-			// the entry whose underlying OutfitEntry::name matches the
-			// persisted one.
-			wxTreeItemId root = outfitList->GetRootItem();
-			wxTreeItemIdValue pcookie;
-			bool found = false;
-			for (wxTreeItemId pluginItem = outfitList->GetFirstChild(root, pcookie); pluginItem.IsOk() && !found; pluginItem = outfitList->GetNextChild(root, pcookie)) {
-				wxTreeItemIdValue ocookie;
-				for (wxTreeItemId child = outfitList->GetFirstChild(pluginItem, ocookie); child.IsOk(); child = outfitList->GetNextChild(pluginItem, ocookie)) {
-					auto* d = dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(child));
-					if (!d || d->kind != LLTreeItemData::Kind::Outfit)
-						continue;
-					if (d->topIndex < 0 || d->topIndex >= static_cast<int>(filteredOutfits.size()))
-						continue;
-					if (filteredOutfits[d->topIndex]->name == lastOutfit) {
-						outfitList->Expand(pluginItem);
-						outfitList->SelectItem(child);
-						outfitList->EnsureVisible(child);
-						found = true;
-						break;
-					}
+		// The outfit chosen last (by its name), else "(Default outfit)"
+		const std::string lastOutfit = Config["LLPreviewer/LastOutfit"];
+		wxTreeItemId root = outfitList->GetRootItem();
+		wxTreeItemIdValue pcookie;
+		wxTreeItemId found;
+		wxTreeItemId defaultItem = outfitList->GetFirstChild(root, pcookie);
+		for (wxTreeItemId pluginItem = outfitList->GetNextChild(root, pcookie); pluginItem.IsOk() && !found.IsOk() && !lastOutfit.empty(); pluginItem = outfitList->GetNextChild(root, pcookie)) {
+			wxTreeItemIdValue ocookie;
+			for (wxTreeItemId child = outfitList->GetFirstChild(pluginItem, ocookie); child.IsOk(); child = outfitList->GetNextChild(pluginItem, ocookie)) {
+				auto* d = dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(child));
+				if (!d || d->kind != LLTreeItemData::Kind::Outfit || d->topIndex < 0 || d->topIndex >= static_cast<int>(filteredOutfits.size()))
+					continue;
+				if (filteredOutfits[d->topIndex]->name == lastOutfit) {
+					outfitList->Expand(pluginItem);
+					found = child;
+					break;
 				}
 			}
 		}
+		if (!found.IsOk())
+			found = defaultItem;
+		if (found.IsOk()) {
+			outfitList->SelectItem(found);
+			outfitList->EnsureVisible(found);
+		}
 	}
+	restoringSelection_ = false;
+	UpdateBodyTexturesButton();
+	if (selectedOutfit_ || !currentHeadNpc.first.empty())
+		ShowOutfitSelection();
 }
 
 void LeveledListPreviewer::OnLoadLoadOrder(wxCommandEvent& WXUNUSED(event)) {
 	LoadESPFile(std::string());
+}
+
+std::string LeveledListPreviewer::DataPath() const {
+	std::string dataPath = Config["GameDataPath"];
+	if (!dataPath.empty() && dataPath.back() != '/' && dataPath.back() != '\\')
+		dataPath += '/';
+	return dataPath;
+}
+
+void LeveledListPreviewer::OnOutputMod(wxCommandEvent& WXUNUSED(event)) {
+	// The output plugin and files are read with the load order.
+	if (EditOutputMod(this, DataPath()))
+		LoadESPFile(lastESPFilepath);
 }
 
 void LeveledListPreviewer::OnReloadESP(wxCommandEvent&) {
@@ -692,6 +767,14 @@ void LeveledListPreviewer::RefreshOutfitList() {
 	std::string query = searchCtrl->GetValue().ToStdString();
 	uint16_t minLv = static_cast<uint16_t>(levelMinSpin->GetValue());
 	uint16_t maxLv = static_cast<uint16_t>(levelMaxSpin->GetValue());
+
+	// The NPC's own outfit comes first.
+	{
+		auto* d = new LLTreeItemData();
+		d->kind = LLTreeItemData::Kind::DefaultOutfit;
+		d->tooltip = "The selected NPC's default outfit (DOFT)";
+		outfitList->AppendItem(root, _("(Default outfit)"), -1, -1, d);
+	}
 
 	// Apply search filter
 	auto searchResults = data.SearchByName(query);
@@ -788,11 +871,17 @@ void LeveledListPreviewer::RefreshNpcList() {
 		return human;
 	};
 
+	const int pluginSelection = npcPluginChoice_ ? npcPluginChoice_->GetSelection() : wxNOT_FOUND;
+	std::string pluginFilter = pluginSelection > 0 ? npcPluginChoices_[pluginSelection] : std::string();
+	std::transform(pluginFilter.begin(), pluginFilter.end(), pluginFilter.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
 	auto& npcs = data.GetNPCs();
 	wxTreeItemId root = npcList->AddRoot(wxT("npcs-root"));
 	wxTreeItemId selectedNode;
 	for (size_t i = 0; i < npcs.size(); ++i) {
 		const auto& n = npcs[i];
+		if (!pluginFilter.empty() && n.Key().first != pluginFilter)
+			continue;
 		if (!queryLower.empty()) {
 			std::string hay = n.displayName + " " + n.editorId + " " + n.fullName;
 			std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -837,45 +926,67 @@ void LeveledListPreviewer::OnNpcSelected(wxTreeEvent& event) {
 	if (!d)
 		return;
 
-	if (d->kind == LLTreeItemData::Kind::Npc) {
-		if (d->topIndex < 0 || d->topIndex >= static_cast<int>(filteredNpcIndices.size()))
-			return;
-		size_t idx = filteredNpcIndices[d->topIndex];
-		auto& npcs = data.GetNPCs();
-		if (idx >= npcs.size())
-			return;
-		SelectNpc(npcs[idx], /*loadDefaultOutfit*/ true);
-		// After the outfit loads, refresh this NPC node's variant subtree.
-		PopulateVariantSubtree(npcList, id);
-		npcList->Expand(id);
+	if (d->kind != LLTreeItemData::Kind::Npc || d->topIndex < 0 || d->topIndex >= static_cast<int>(filteredNpcIndices.size()))
 		return;
-	}
-
-	if (d->kind == LLTreeItemData::Kind::Variant) {
-		if (d->unavailable)
-			return;
-		ActivateVariantChain(d->groupId, d->variantIdx, /*descend*/ true);
+	size_t idx = filteredNpcIndices[d->topIndex];
+	auto& npcs = data.GetNPCs();
+	if (idx >= npcs.size())
 		return;
-	}
-
-	if (d->kind == LLTreeItemData::Kind::Group) {
-		// Selecting a gate group node activates its first variant.
-		for (auto& g : useAnyGroups_) {
-			if (g.groupId == d->groupId) {
-				if (!g.variants.empty())
-					ActivateVariantChain(d->groupId, g.variants.front().variantIdx, /*descend*/ true);
-				break;
-			}
-		}
-	}
+	// The list follows an NPC chosen elsewhere (Head field): nothing to load again.
+	if (restoringSelection_ && npcs[idx].Key() == currentHeadNpc && !headShapeNames.empty())
+		return;
+	SelectNpc(npcs[idx], /*showOutfit*/ !restoringSelection_);
 }
 
 void LeveledListPreviewer::UpdateBodyTexturesButton() {
 	const bool npcShown = !currentHeadNpc.first.empty() && data.FindNpc(currentHeadNpc) != nullptr;
 	if (bodyTexturesBtn_)
 		bodyTexturesBtn_->Enable(npcShown);
-	if (GetMenuBar())
+	if (saveOutfitBtn_)
+		saveOutfitBtn_->Enable(npcShown);
+	if (GetMenuBar()) {
 		GetMenuBar()->Enable(ID_BodyTextures, npcShown);
+		GetMenuBar()->Enable(ID_SaveOutfit, npcShown);
+	}
+}
+
+void LeveledListPreviewer::RefreshNpcPluginChoice() {
+	if (!npcPluginChoice_)
+		return;
+	// The plugins that define NPCs, in load order, with their numbers of NPCs
+	std::map<std::string, std::pair<std::string, size_t>> plugins; // lower-case name → (name, NPCs)
+	for (auto& npc : data.GetNPCs()) {
+		auto& entry = plugins[npc.Key().first];
+		entry.first = npc.plugin;
+		++entry.second;
+	}
+	std::vector<std::pair<size_t, std::string>> ordered;
+	std::map<std::string, size_t> rank;
+	const auto& loadOrder = data.GetEngineLoadOrder();
+	for (size_t i = 0; i < loadOrder.size(); ++i) {
+		std::string lower = loadOrder[i].name;
+		std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		rank[lower] = i;
+	}
+	for (auto& [lower, entry] : plugins)
+		ordered.emplace_back(rank.count(lower) ? rank[lower] : loadOrder.size(), lower);
+	std::sort(ordered.begin(), ordered.end());
+
+	std::string remembered = Config["LLPreviewer/NpcPlugin"];
+	std::transform(remembered.begin(), remembered.end(), remembered.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	npcPluginChoice_->Clear();
+	npcPluginChoices_.clear();
+	npcPluginChoice_->Append(wxString::Format(_("All plugins (%zu NPCs)"), data.GetNPCs().size()));
+	npcPluginChoices_.emplace_back();
+	int selection = 0;
+	for (auto& [position, lower] : ordered) {
+		const auto& entry = plugins[lower];
+		if (lower == remembered)
+			selection = static_cast<int>(npcPluginChoices_.size());
+		npcPluginChoice_->Append(wxString::Format("%s (%zu)", wxString::FromUTF8(entry.first), entry.second));
+		npcPluginChoices_.push_back(entry.first);
+	}
+	npcPluginChoice_->SetSelection(selection);
 }
 
 void LeveledListPreviewer::ResolveNpcSkinTextures() {
@@ -886,9 +997,19 @@ void LeveledListPreviewer::ResolveNpcSkinTextures() {
 }
 
 void LeveledListPreviewer::OnBodyTextures(wxCommandEvent& WXUNUSED(event)) {
-	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
-	if (!npc) {
+	if (currentHeadNpc.first.empty() || !data.FindNpc(currentHeadNpc)) {
 		wxMessageBox(_("Select an NPC first."), _("Body Textures"), wxICON_INFORMATION, this);
+		return;
+	}
+	// Everything the editor saves goes into the output mod; it is read with the load order.
+	if (data.OutputPluginPath().empty()) {
+		if (!EditOutputMod(this, DataPath()))
+			return;
+		LoadESPFile(lastESPFilepath);
+	}
+	const lldata::NPCEntry* npc = data.FindNpc(currentHeadNpc);
+	if (!npc) {
+		wxLogError("Body textures: the NPC %s isn't loaded any more", lldata::NpcKeyText(currentHeadNpc));
 		return;
 	}
 	lldata::NpcSkinEditInfo info;
@@ -952,38 +1073,33 @@ void LeveledListPreviewer::OnBodyTextures(wxCommandEvent& WXUNUSED(event)) {
 		}
 	}
 
-	std::string dataPath = Config["GameDataPath"];
-	if (!dataPath.empty() && dataPath.back() != '/' && dataPath.back() != '\\')
-		dataPath += '/';
 	const lldata::NPCEntry npcCopy = *npc;
-	NpcSkinDialog dialog(this, data, npcCopy, info, current, modelSpace, headTextures, dataPath, Config["AppDir"] + "/PluginBackups", [this, npcCopy](const NpcSkinDialog::Textures* preview) {
-		if (preview)
-			skinPreview_ = *preview;
-		else
-			skinPreview_.reset();
-		if (const lldata::NPCEntry* shown = data.FindNpc(npcCopy.Key()))
-			SelectNpc(*shown, /*loadDefaultOutfit*/ false);
-	});
-	if (dialog.ShowModal() != wxID_OK)
-		return;
+	NpcSkinDialog dialog(this,
+						 data,
+						 npcCopy,
+						 info,
+						 current,
+						 modelSpace,
+						 headTextures,
+						 DataPath(),
+						 Config["AppDir"] + "/PluginBackups",
+						 [this, npcCopy](const NpcSkinDialog::Textures* preview, const NpcSkinDialog::HeadTextures* head) {
+							 if (preview)
+								 skinPreview_ = *preview;
+							 else
+								 skinPreview_.reset();
+							 headPreview_ = head ? *head : NpcSkinDialog::HeadTextures();
+							 if (const lldata::NPCEntry* shown = data.FindNpc(npcCopy.Key()))
+								 SelectNpc(*shown, /*showOutfit*/ false);
+						 });
+	const bool saved = dialog.ShowModal() == wxID_OK;
 	skinPreview_.reset();
+	headPreview_.clear();
+	if (!saved)
+		return;
 	if (const lldata::NPCEntry* shown = data.FindNpc(npcCopy.Key()))
-		SelectNpc(*shown, /*loadDefaultOutfit*/ false);
-	SetStatusText(wxString::Format(_("Saved the body textures of %s in %s"), wxString::FromUTF8(npcCopy.displayName), wxString::FromUTF8(dialog.SavedPlugin())));
-}
-
-void LeveledListPreviewer::OnViewTabChanged(wxBookCtrlEvent& event) {
-	// Persist the active tab so the previewer reopens on whichever view (Outfits
-	// or NPCs) the user was last using.
-	Config.SetValue("LLPreviewer/ActiveTab", event.GetSelection());
-
-	// Re-sync the NPC list when switching INTO the NPCs tab so the currently
-	// selected NPC (driven by Outfit-mode head selector or vice versa) is
-	// highlighted. Refresh is also responsible for re-applying the search
-	// filter the user typed last time.
-	if (event.GetSelection() == 1)
-		RefreshNpcList();
-	event.Skip();
+		SelectNpc(*shown, /*showOutfit*/ false);
+	SetStatusText(wxString::Format(_("Saved the textures of %s: %s in the output mod"), wxString::FromUTF8(npcCopy.displayName), wxString::FromUTF8(dialog.Saved())));
 }
 
 // ---------------------------------------------------------------------------
@@ -1621,6 +1737,43 @@ void LeveledListPreviewer::ClearHeadMeshes() {
 	hairShapeCovered_.clear();
 }
 
+void LeveledListPreviewer::ApplyHeadTexturePreview(const std::string& meshName) {
+	if (headPreview_.empty())
+		return;
+	Mesh* m = gls.GetMesh(meshName);
+	auto textures = shapeTexFiles.find(meshName);
+	if (!m || textures == shapeTexFiles.end())
+		return;
+	const std::string dataPath = DataPath();
+	std::vector<std::string> texFiles = textures->second;
+	bool changed = false;
+	for (auto& file : texFiles) {
+		// The texture as a TXST stores it: below the textures folder, backslashes, lower case
+		std::string key = file;
+		std::replace(key.begin(), key.end(), '/', '\\');
+		std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		auto pos = key.rfind("\\textures\\");
+		key = pos != std::string::npos ? key.substr(pos + 10) : key;
+		auto replacement = headPreview_.find(key);
+		if (replacement == headPreview_.end())
+			continue;
+		std::string relative = "textures/" + replacement->second;
+		std::replace(relative.begin(), relative.end(), '\\', '/');
+		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(dataPath, relative);
+		file = resolved.empty() ? dataPath + relative : resolved;
+		changed = true;
+	}
+	if (!changed)
+		return;
+	GLMaterial* glMat = gls.AddMaterial(texFiles, Config["AppDir"] + "/res/shaders/game_lighting.vert", Config["AppDir"] + "/res/shaders/game_lighting.frag");
+	if (!glMat)
+		return;
+	m->material = glMat;
+	shapeMaterials[meshName] = glMat;
+	gls.UpdateShaders(m);
+	wxLogMessage("LeveledListPreviewer: Previewing head textures on '%s'", meshName);
+}
+
 void LeveledListPreviewer::LoadHeadMesh(const lldata::NPCEntry& npc) {
 	ClearHeadMeshes();
 
@@ -1642,94 +1795,25 @@ void LeveledListPreviewer::LoadHeadMesh(const lldata::NPCEntry& npc) {
 	std::snprintf(formIdBuf, sizeof(formIdBuf), "%08X", npc.formId & 0x00FFFFFFu);
 	std::string relativePath = "meshes/actors/character/FaceGenData/FaceGeom/" + npc.plugin + "/" + formIdBuf + ".nif";
 
-	// Load NIF via the same three-way chain LoadNifFromPath uses: loose exact →
-	// loose case-insensitive → BSA via FSManager. The BSA path is what matters
-	// here — vanilla DLC FaceGen NIFs (Dawnguard / HearthFires / Dragonborn)
-	// ship packed inside the DLC BSAs, never as loose files, so the previous
-	// nif.Load(resolvedPath) failed silently on them.
-	std::string baseGamePath = Config["GameDataPath"];
-	if (!baseGamePath.empty() && baseGamePath.back() != '/' && baseGamePath.back() != '\\')
-		baseGamePath += '/';
-
+	// The FaceGen NIF of the defining plugin, else of the latest override plugin
+	// that has one: loose (the output mod's, then the Data folder's) or in an
+	// archive (vanilla DLC FaceGen NIFs only ship inside the DLC BSAs).
 	NifFile nif;
-	bool loaded = false;
-	std::string loadedPath = relativePath;
-
-	std::string fullPath = baseGamePath + relativePath;
-	if (wxFileName::FileExists(fullPath))
-		loaded = (nif.Load(fullPath) == 0);
-	if (!loaded) {
-		std::string resolved = lldata::LeveledListData::ResolveCaseInsensitive(baseGamePath, relativePath);
-		if (!resolved.empty())
-			loaded = (nif.Load(resolved) == 0);
-	}
-	if (!loaded) {
-		for (FSArchiveFile* archive : FSManager::archiveList()) {
-			if (!archive || !archive->hasFile(relativePath))
-				continue;
-			wxMemoryBuffer outData;
-			archive->fileContents(relativePath, outData);
-			if (outData.IsEmpty())
-				continue;
-			std::string content(static_cast<char*>(outData.GetData()), outData.GetDataLen());
-			std::istringstream stream(content, std::istringstream::binary);
-			loaded = (nif.Load(stream) == 0);
-			break;
-		}
-	}
-
-	// If the primary (native) path didn't resolve, walk the override chain —
-	// every plugin that has an NPC_ record for this NPC is a candidate, and the
-	// CK writes FaceGen under the plugin that last modified the face. Iterate
-	// in REVERSE scan order (latest first) to approximate "highest priority
-	// plugin wins" behavior.
-	if (!loaded) {
-		for (auto it = npc.overrides.rbegin(); it != npc.overrides.rend() && !loaded; ++it) {
-			const std::string& ovPlugin = it->first;
-			uint32_t ovFormId = it->second;
-			if (ovPlugin == npc.plugin && ovFormId == npc.formId)
-				continue; // already tried above
-			char ovBuf[16];
-			std::snprintf(ovBuf, sizeof(ovBuf), "%08X", ovFormId & 0x00FFFFFFu);
-			std::string ovRelPath = "meshes/actors/character/FaceGenData/FaceGeom/" + ovPlugin + "/" + ovBuf + ".nif";
-
-			std::string ovFull = baseGamePath + ovRelPath;
-			if (wxFileName::FileExists(ovFull) && nif.Load(ovFull) == 0) {
-				loaded = true;
-				loadedPath = ovRelPath;
-				wxLogMessage("LeveledListPreviewer: FaceGen via override (loose): %s", ovRelPath);
-				break;
-			}
-			std::string ovResolved = lldata::LeveledListData::ResolveCaseInsensitive(baseGamePath, ovRelPath);
-			if (!ovResolved.empty() && nif.Load(ovResolved) == 0) {
-				loaded = true;
-				loadedPath = ovRelPath;
-				wxLogMessage("LeveledListPreviewer: FaceGen via override (loose CI): %s", ovRelPath);
-				break;
-			}
-			for (FSArchiveFile* archive : FSManager::archiveList()) {
-				if (!archive || !archive->hasFile(ovRelPath))
-					continue;
-				wxMemoryBuffer outData;
-				archive->fileContents(ovRelPath, outData);
-				if (outData.IsEmpty())
-					continue;
-				std::string content(static_cast<char*>(outData.GetData()), outData.GetDataLen());
-				std::istringstream stream(content, std::istringstream::binary);
-				if (nif.Load(stream) == 0) {
-					loaded = true;
-					loadedPath = ovRelPath;
-					wxLogMessage("LeveledListPreviewer: FaceGen via override (BSA): %s", ovRelPath);
-					break;
-				}
-			}
-		}
-	}
-
-	if (!loaded) {
+	const std::string loadedPath = data.FindFaceGenNif(npc);
+	std::vector<char> nifData;
+	if (loadedPath.empty() || !data.ReadGameFile(loadedPath, nifData)) {
 		wxLogWarning("LeveledListPreviewer: FaceGen NIF not found (native path + %zu overrides): %s", npc.overrides.size(), relativePath);
 		return;
 	}
+	{
+		std::istringstream stream(std::string(nifData.begin(), nifData.end()), std::istringstream::binary);
+		if (nif.Load(stream) != 0) {
+			wxLogError("LeveledListPreviewer: Failed to load the FaceGen NIF %s", loadedPath);
+			return;
+		}
+	}
+	if (loadedPath != relativePath)
+		wxLogMessage("LeveledListPreviewer: FaceGen via override: %s", loadedPath);
 
 	// Position correction for head shapes. We're not running a skinning shader,
 	// so AddMeshFromNif positions each shape using its stored xformSkinToGlobal,
@@ -1835,8 +1919,10 @@ void LeveledListPreviewer::LoadHeadMesh(const lldata::NPCEntry& npc) {
 
 		m->CreateBuffers();
 		AddNifShapeTextures(&nif, shapeName, nullptr, meshName);
-		if (NiShader* shader = nif.GetShader(nif.FindBlockByName<NiShape>(shapeName)); shader && shader->bslspShaderType == BSLSP_FACE)
+		if (NiShader* shader = nif.GetShader(nif.FindBlockByName<NiShape>(shapeName)); shader && shader->bslspShaderType == BSLSP_FACE) {
 			headFaceShapes_.insert(meshName);
+			ApplyHeadTexturePreview(meshName);
+		}
 		headShapeNames.push_back(meshName);
 		shapeNifSource[meshName] = relativePath;
 		headShapeNifName_[meshName] = shapeName;
@@ -1907,8 +1993,8 @@ void LeveledListPreviewer::OnHeadEntered(wxCommandEvent& WXUNUSED(event)) {
 		currentHeadNpc = {};
 		skinPreview_.reset();
 		UpdateBodyTexturesButton();
-		UpdateNpcWigOptions();
-		RefreshWigChoice();
+		LoadRememberedNpcWig();
+		SelectWigListEntry();
 		hasNpcSkinTextures = false;
 		npcBodyPartTextures = {};
 		hasNpcTint = false;
@@ -1923,8 +2009,8 @@ void LeveledListPreviewer::OnHeadEntered(wxCommandEvent& WXUNUSED(event)) {
 			bodyGameVerts.clear();
 			LoadBodyMeshes();
 		}
-		RefreshMeshOverlay();
-		gls.RenderOneFrame();
+		// Without an NPC there is no default outfit to show.
+		ShowOutfitSelection();
 		return;
 	}
 
@@ -1947,14 +2033,18 @@ void LeveledListPreviewer::OnHeadEntered(wxCommandEvent& WXUNUSED(event)) {
 	}
 
 	auto& npc = data.GetNPCs()[it->second];
-	SelectNpc(npc, /*loadDefaultOutfit*/ false);
+	SelectNpc(npc, /*showOutfit*/ true);
+	// The NPCs box selects the NPC too (if it lists it).
+	restoringSelection_ = true;
+	RefreshNpcList();
+	restoringSelection_ = false;
 }
 
 // ---------------------------------------------------------------------------
 // SelectNpc — shared head + body + skin texture wiring for both modes
 // ---------------------------------------------------------------------------
 
-void LeveledListPreviewer::SelectNpc(const lldata::NPCEntry& npc, bool loadDefaultOutfit) {
+void LeveledListPreviewer::SelectNpc(const lldata::NPCEntry& npc, bool showOutfit) {
 	currentHeadNpc = npc.Key();
 	Config.SetValue("LLPreviewer/HeadNpc", lldata::NpcKeyText(currentHeadNpc));
 	LoadHeadMesh(npc);
@@ -2003,43 +2093,15 @@ void LeveledListPreviewer::SelectNpc(const lldata::NPCEntry& npc, bool loadDefau
 		ReconcileBodyAndOutfitShapes();
 	}
 
-	if (loadDefaultOutfit) {
-		const lldata::OutfitEntry* outfit = data.ResolveNpcDefaultOutfit(npc);
-		if (outfit) {
-			wxLogMessage("SelectNpc: rendering default outfit '%s' for NPC '%s'", outfit->name.c_str(), npc.editorId.c_str());
-			LoadOutfitMeshes(*outfit);
-		}
-		else {
-			// No default outfit known — drop any previously loaded outfit pieces
-			// so the NPC stands in just race body + head.
-			if (canvas && context)
-				canvas->SetCurrent(*context);
-			ClearNpcWig();
-			for (auto& name : outfitShapeNames)
-				gls.DeleteMesh(name);
-			outfitShapeNames.clear();
-			outfitGameVerts.clear();
-			shapeArmoBodySlots.clear();
-			wigShapes_.clear();
-			useAnyGroups_.clear();
-			shapeUseAnyPath_.clear();
-			variantNifLoadFailures_.clear();
-			loadedOutfitPieces_.clear();
-			renderPieceIdx_.clear();
-			currentOutfit = nullptr;
-			UpdateNpcWigOptions();
-			RefreshWigChoice();
-			ApplyRaceBodyPartVisibility();
-			// Distinguish "no DOFT defined" (normal for creatures) from "DOFT exists
-			// but couldn't be resolved" (mod outfit chain not loaded).
-			if (npc.defaultOutfitFormIdRaw == 0)
-				SetStatusText(wxString::Format(_("NPC '%s' has no default outfit"), wxString::FromUTF8(logName)));
-			else
-				SetStatusText(
-					wxString::Format(_("NPC '%s' default outfit unresolvable (defined in '%s')"), wxString::FromUTF8(logName), wxString::FromUTF8(npc.defaultOutfitSourcePlugin)));
-		}
+	// The NPC's remembered wig
+	LoadRememberedNpcWig();
+	SelectWigListEntry();
+
+	if (showOutfit) {
+		ShowOutfitSelection();
+		return;
 	}
-	else if (currentOutfit && outfitShownMale_ != ShowsMaleActor()) {
+	if (currentOutfit && outfitShownMale_ != ShowsMaleActor()) {
 		// The outfit on display is loaded again with the models for the new NPC's sex.
 		LoadOutfitMeshes(*currentOutfit);
 	}
@@ -2066,8 +2128,20 @@ void LeveledListPreviewer::UpdateHeadVisibility() {
 }
 
 void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
-	if (bodyShapeNames.empty() && headShapeNames.empty() && npcWigShapeNames_.empty())
+	if (bodyShapeNames.empty() && headShapeNames.empty() && npcWigShapeNames_.empty() && wigShapes_.empty())
 		return;
+
+	// A wig chosen for the NPC, or no wig, takes the place of the hair pieces
+	// of the outfit on display (variant switches show gated shapes again).
+	if (npcWigMode_ != WigMode::Default) {
+		for (auto& name : wigShapes_) {
+			if (std::find(npcWigShapeNames_.begin(), npcWigShapeNames_.end(), name) != npcWigShapeNames_.end())
+				continue;
+			Mesh* m = gls.GetMesh(name);
+			if (m && m->bVisible)
+				gls.SetMeshVisibility(name, false);
+		}
+	}
 
 	// Gather slot coverage from currently VISIBLE outfit shapes only. Slots
 	// 32/33/37 may be contributed by either NIF dismember partitions or by
@@ -2486,19 +2560,12 @@ void LeveledListPreviewer::OnHighWeightChanged(wxCommandEvent& event) {
 
 	// No preset active (or no morph maps) — full reload of body and outfit needed
 	// for correct weight variant NIFs.
-	if (outfitList) {
-		wxTreeItemId selId = outfitList->GetSelection();
-		if (selId.IsOk()) {
-			auto* d = dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(selId));
-			if (d && d->kind == LLTreeItemData::Kind::Outfit && d->topIndex >= 0 && d->topIndex < static_cast<int>(filteredOutfits.size())) {
-				LoadOutfitMeshes(*filteredOutfits[d->topIndex]);
-				gls.RenderOneFrame();
-				return;
-			}
-		}
+	if (currentOutfit) {
+		ShowOutfitSelection();
+		return;
 	}
 
-	// Fallback: no outfit selected, just reload body
+	// Fallback: no outfit on display, just reload body
 	for (auto& name : bodyShapeNames)
 		gls.DeleteMesh(name);
 	bodyShapeNames.clear();
@@ -2522,19 +2589,30 @@ void LeveledListPreviewer::OnOutfitSelected(wxTreeEvent& event) {
 	if (!d)
 		return;
 
+	if (d->kind == LLTreeItemData::Kind::DefaultOutfit) {
+		selectedOutfit_ = nullptr;
+		Config.SetValue("LLPreviewer/LastOutfit", std::string());
+		if (!restoringSelection_)
+			ShowOutfitSelection();
+		return;
+	}
+
 	if (d->kind == LLTreeItemData::Kind::Outfit) {
 		if (d->topIndex < 0 || d->topIndex >= static_cast<int>(filteredOutfits.size()))
 			return;
 		if (d->unavailable)
 			return;
 		wxLogMessage("OnOutfitSelected: index=%d name='%s' isLoadingESP=%d", d->topIndex, filteredOutfits[d->topIndex]->name.c_str(), isLoadingESP_ ? 1 : 0);
-		Config.SetValue("LLPreviewer/LastOutfit", filteredOutfits[d->topIndex]->name);
-		LoadOutfitMeshes(*filteredOutfits[d->topIndex]);
-		// After the outfit loads, surface its variant gate tree as children.
-		PopulateVariantSubtree(outfitList, id);
-		outfitList->Expand(id);
+		selectedOutfit_ = filteredOutfits[d->topIndex];
+		Config.SetValue("LLPreviewer/LastOutfit", selectedOutfit_->name);
+		// The outfit loads with the selected NPC and wig; its variant gate tree becomes the node's children.
+		if (!restoringSelection_)
+			ShowOutfitSelection();
 		return;
 	}
+
+	if (restoringSelection_)
+		return;
 
 	if (d->kind == LLTreeItemData::Kind::Variant) {
 		if (d->unavailable)
@@ -2871,8 +2949,9 @@ void LeveledListPreviewer::ClearNpcWig() {
 }
 
 // The remembered wig choices are kept as "<npc>><wig>" pairs separated by
-// '|', both RecordKeyText() / NpcKeyText() keys. File names can't contain
-// '>' or '|'.
+// '|': the NPC as NpcKeyText(), the wig as "none", as the RecordKeyText() of
+// the wig ARMO or wig list, or as "<list>*<the list's wig shown>". File
+// names can't contain '>', '|' or '*'.
 static std::map<std::string, std::string> ReadNpcWigChoices() {
 	std::map<std::string, std::string> choices;
 	std::string text = Config["LLPreviewer/NpcWigs"];
@@ -2890,9 +2969,13 @@ static std::map<std::string, std::string> ReadNpcWigChoices() {
 	return choices;
 }
 
+// An empty `wigKey` forgets the NPC's choice (its default wig).
 static void SaveNpcWigChoice(const std::string& npcKey, const std::string& wigKey) {
 	std::map<std::string, std::string> choices = ReadNpcWigChoices();
-	choices[npcKey] = wigKey;
+	if (wigKey.empty())
+		choices.erase(npcKey);
+	else
+		choices[npcKey] = wigKey;
 	std::string text;
 	for (auto& [npc, wig] : choices) {
 		if (!text.empty())
@@ -2916,263 +2999,275 @@ const std::vector<lldata::TextureOverride>& LeveledListPreviewer::PieceTextureOv
 }
 
 bool LeveledListPreviewer::IsWigPiece(const lldata::OutfitPiece& piece) {
-	const std::string& nifPath = PieceNif(piece);
+	return IsWigModelAt(piece, PieceNif(piece));
+}
+
+bool LeveledListPreviewer::IsWigModelAt(const lldata::OutfitPiece& piece, const std::string& nifPath) {
+	return ModelHairShare(piece, nifPath) >= kWigHairShare;
+}
+
+float LeveledListPreviewer::ModelHairShare(const lldata::OutfitPiece& piece, const std::string& nifPath) {
 	if (nifPath.empty() || !OnlyHairSlots(piece.bodySlots))
-		return false;
-	// IsWigModel's slot condition holds for every piece that gets here, so the
-	// result depends on the NIF only.
-	auto cached = wigModelCache_.find(nifPath);
-	if (cached != wigModelCache_.end())
+		return 0.0f;
+	// The slot condition holds for every piece that gets here, so the share
+	// depends on the NIF only.
+	auto cached = hairShareCache_.find(nifPath);
+	if (cached != hairShareCache_.end())
 		return cached->second;
-	bool wig = false;
+	float share = 0.0f;
 	std::vector<char> bytes;
 	if (!data.ReadGameFile(nifPath, bytes)) {
-		wxLogWarning("IsWigPiece: NIF of '%s' not found: %s", piece.name, nifPath);
+		wxLogWarning("ModelHairShare: NIF of '%s' not found: %s", piece.name, nifPath);
 	}
 	else {
 		std::string content(bytes.data(), bytes.size());
 		std::istringstream stream(content, std::istringstream::binary);
 		NifFile nif;
 		if (nif.Load(stream) != 0)
-			wxLogError("IsWigPiece: Failed to read NIF of '%s': %s", piece.name, nifPath);
+			wxLogError("ModelHairShare: Failed to read NIF of '%s': %s", piece.name, nifPath);
 		else
-			wig = IsWigModel(piece, nif);
+			share = HairTintShare(nif);
 	}
-	wigModelCache_[nifPath] = wig;
-	return wig;
+	hairShareCache_[nifPath] = share;
+	return share;
 }
 
-void LeveledListPreviewer::UpdateNpcWigOptions() {
-	if (!npcWigOptionsDirty_ && npcWigOptionsNpc_ == currentHeadNpc)
+float LeveledListPreviewer::ArmoHairShare(lldata::FormId armo) {
+	auto cached = armoHairShareCache_.find(armo);
+	if (cached != armoHairShareCache_.end())
+		return cached->second;
+	// The ARMO's pieces: one per ARMA; a leveled list's pieces are other records'.
+	float share = 0.0f;
+	const lldata::OutfitEntry outfit = data.BuildOutfitFromItems({armo}, std::string());
+	for (const auto& piece : outfit.pieces) {
+		if (piece.formId == armo)
+			share = std::max({share, ModelHairShare(piece, piece.nifPath), ModelHairShare(piece, piece.nifPathMale)});
+	}
+	armoHairShareCache_[armo] = share;
+	return share;
+}
+
+bool LeveledListPreviewer::IsWigArmo(lldata::FormId armo) {
+	return ArmoHairShare(armo) >= kWigHairShare;
+}
+
+bool LeveledListPreviewer::IsWigItem(lldata::FormId item, bool hairPieces) {
+	auto passes = [&](lldata::FormId armo) {
+		const float share = ArmoHairShare(armo);
+		return hairPieces ? share > 0.0f : share >= kWigHairShare;
+	};
+	if (passes(item))
+		return true;
+	const std::vector<lldata::FormId> armors = data.HairSlotListArmors(item);
+	return !armors.empty() && std::all_of(armors.begin(), armors.end(), passes);
+}
+
+void LeveledListPreviewer::EnsureWigChoices() {
+	if (!wigChoicesDirty_)
 		return;
-	npcWigOptionsDirty_ = false;
-	npcWigOptionsNpc_ = currentHeadNpc;
-	npcWigOptions_.clear();
-	npcWigChoice_ = -1;
+	wigChoicesDirty_ = false;
+	wxBusyCursor wait;
+	wigChoices_.clear();
+	for (auto& choice : data.GetWigChoices()) {
+		const bool wig = choice.type == "LVLI" ? std::all_of(choice.members.begin(), choice.members.end(), [this](lldata::FormId armo) { return IsWigArmo(armo); })
+											  : IsWigArmo(choice.formId);
+		if (wig)
+			wigChoices_.push_back(std::move(choice));
+	}
+	wxLogMessage("EnsureWigChoices: %zu wigs and wig lists", wigChoices_.size());
+}
 
-	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
-	npcDefaultOutfit_ = npc ? data.ResolveNpcDefaultOutfit(*npc) : nullptr;
-	if (npcDefaultOutfit_) {
-		wxBusyCursor wait;
-		// The wigs whose gates above their own gate are on the first variant, in
-		// the order of the pieces, one per ARMO. The options are the wigs of the
-		// first one's gate, or the first one if it is outside of gates.
-		std::vector<WigOption> found;
-		for (size_t i : SelectPiecesForNpcRace(*npcDefaultOutfit_)) {
-			const lldata::OutfitPiece& piece = npcDefaultOutfit_->pieces[i];
-			const auto& path = piece.useAnyPath;
-			if (!path.empty() && !IsFirstVariantPath(std::vector<std::pair<int, int>>(path.begin(), path.end() - 1)))
+void LeveledListPreviewer::RefreshWigList() {
+	if (!wigList_)
+		return;
+	EnsureWigChoices();
+	std::string query = wigSearchCtrl_ ? wigSearchCtrl_->GetValue().ToStdString(wxConvUTF8) : std::string();
+	std::transform(query.begin(), query.end(), query.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+	const bool restoring = restoringSelection_;
+	restoringSelection_ = true;
+	wigList_->Freeze();
+	wigList_->DeleteAllItems();
+	wxTreeItemId root = wigList_->AddRoot(wxT("wigs-root"));
+	auto add = [&](wxTreeItemId parent, const wxString& label, LLTreeItemData::Kind kind, lldata::FormId formId, lldata::FormId listFormId, const std::string& tooltip) {
+		auto* d = new LLTreeItemData();
+		d->kind = kind;
+		d->formId = formId;
+		d->listFormId = listFormId;
+		d->tooltip = tooltip;
+		return wigList_->AppendItem(parent, label, -1, -1, d);
+	};
+	add(root, _("(Default wig)"), LLTreeItemData::Kind::WigDefault, 0, 0, "The NPC's own wig: the one of its default outfit, worn with other outfits too unless a shown piece of the outfit uses its slots");
+	add(root, _("(No wig)"), LLTreeItemData::Kind::WigNone, 0, 0, "No wig: the wigs of the shown outfit are taken away");
+	for (const auto& choice : wigChoices_) {
+		if (!query.empty()) {
+			std::string label = choice.label;
+			std::transform(label.begin(), label.end(), label.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (label.find(query) == std::string::npos)
 				continue;
-			if (std::any_of(found.begin(), found.end(), [&](const WigOption& w) { return w.formId == piece.formId; }))
-				continue;
-			if (!IsWigPiece(piece))
-				continue;
-			found.push_back({piece.formId, !piece.name.empty() ? piece.name : piece.editorId, path});
 		}
-		auto gateOf = [](const WigOption& w) { return w.path.empty() ? -1 : w.path.back().first; };
-		if (!found.empty()) {
-			int gate = gateOf(found.front());
-			if (gate < 0) {
-				npcWigOptions_.push_back(found.front());
-			}
-			else {
-				for (auto& w : found) {
-					if (gateOf(w) == gate)
-						npcWigOptions_.push_back(w);
+		if (choice.type != "LVLI") {
+			add(root, wxString::FromUTF8(choice.label), LLTreeItemData::Kind::Wig, choice.formId, 0, std::string());
+			continue;
+		}
+		wxTreeItemId list = add(root, wxString::FromUTF8(choice.label) + _("  (leveled list)"), LLTreeItemData::Kind::WigList, choice.formId, 0,
+								"A leveled list of wigs: in game the NPC gets one of them; its entries choose the one shown here");
+		for (lldata::FormId member : choice.members)
+			add(list, wxString::FromUTF8(data.RecordChoiceLabel(member)), LLTreeItemData::Kind::WigListWig, member, choice.formId, std::string());
+	}
+	wigList_->Thaw();
+	restoringSelection_ = restoring;
+	SelectWigListEntry();
+}
+
+void LeveledListPreviewer::SelectWigListEntry() {
+	if (!wigList_)
+		return;
+	wxTreeItemId root = wigList_->GetRootItem();
+	if (!root.IsOk())
+		return;
+	wxTreeItemId found;
+	wxTreeItemIdValue cookie;
+	for (wxTreeItemId item = wigList_->GetFirstChild(root, cookie); item.IsOk() && !found.IsOk(); item = wigList_->GetNextChild(root, cookie)) {
+		auto* d = dynamic_cast<LLTreeItemData*>(wigList_->GetItemData(item));
+		if (!d)
+			continue;
+		if ((npcWigMode_ == WigMode::Default && d->kind == LLTreeItemData::Kind::WigDefault) || (npcWigMode_ == WigMode::None && d->kind == LLTreeItemData::Kind::WigNone))
+			found = item;
+		else if (npcWigMode_ == WigMode::Chosen && d->formId == npcWigRecord_ && (d->kind == LLTreeItemData::Kind::Wig || d->kind == LLTreeItemData::Kind::WigList)) {
+			found = item;
+			// The wig a list shows, if it isn't the list's first one (the list's own entry stands for that)
+			wxTreeItemIdValue childCookie;
+			const wxTreeItemId firstChild = wigList_->GetFirstChild(item, childCookie);
+			for (wxTreeItemId child = firstChild; child.IsOk(); child = wigList_->GetNextChild(item, childCookie)) {
+				auto* c = dynamic_cast<LLTreeItemData*>(wigList_->GetItemData(child));
+				if (c && c->formId == npcWigShown_ && child != firstChild) {
+					found = child;
+					break;
 				}
-				std::stable_sort(npcWigOptions_.begin(), npcWigOptions_.end(), [](const WigOption& a, const WigOption& b) {
-					return a.path.back().second < b.path.back().second;
-				});
 			}
 		}
-
-		npcWigChoice_ = CarriedWigIndex();
-		wxLogMessage("UpdateNpcWigOptions: NPC '%s' has %zu wig(s) in its default outfit, worn with other outfits: '%s' (remembered: '%s')",
-					 lldata::NpcKeyText(currentHeadNpc),
-					 npcWigOptions_.size(),
-					 npcWigChoice_ >= 0 ? npcWigOptions_[npcWigChoice_].label : std::string("none"),
-					 RememberedNpcWig());
-		for (size_t k = 0; k < npcWigOptions_.size(); ++k)
-			wxLogMessage("  wig %zu: '%s' %s", k, npcWigOptions_[k].label, data.RecordKeyText(npcWigOptions_[k].formId));
 	}
-}
-
-std::string LeveledListPreviewer::RememberedNpcWig() const {
-	if (currentHeadNpc.first.empty())
-		return {};
-	std::map<std::string, std::string> choices = ReadNpcWigChoices();
-	auto it = choices.find(lldata::NpcKeyText(currentHeadNpc));
-	return it != choices.end() ? it->second : std::string();
-}
-
-int LeveledListPreviewer::CarriedWigIndex() const {
-	std::string remembered = RememberedNpcWig();
-	for (size_t k = 0; k < npcWigOptions_.size() && !remembered.empty(); ++k) {
-		if (data.RecordKeyText(npcWigOptions_[k].formId) == remembered)
-			return static_cast<int>(k);
-	}
-	for (size_t k = 0; k < npcWigOptions_.size(); ++k) {
-		if (IsFirstVariantPath(npcWigOptions_[k].path))
-			return static_cast<int>(k);
-	}
-	return -1;
-}
-
-int LeveledListPreviewer::FindOutfitWigGate() {
-	if (!currentOutfit || currentOutfit == npcDefaultOutfit_)
-		return -1;
-	for (const auto& gateInfo : currentOutfit->useAnyGroups) {
-		auto gate = std::find_if(useAnyGroups_.begin(), useAnyGroups_.end(), [&](const UseAnyGroup& g) { return g.groupId == gateInfo.groupId; });
-		if (gate == useAnyGroups_.end() || gate->activeIndex < 0 || gate->activeIndex >= static_cast<int>(gate->variants.size()))
-			continue;
-		if (gateInfo.parentGroupId >= 0 && !IsUseAnyPathActive({{gateInfo.parentGroupId, gateInfo.parentVariantIdx}}))
-			continue;
-		std::pair<int, int> shown{gateInfo.groupId, gate->variants[gate->activeIndex].variantIdx};
-		for (size_t i : renderPieceIdx_) {
-			const lldata::OutfitPiece& piece = currentOutfit->pieces[i];
-			if (!piece.useAnyPath.empty() && piece.useAnyPath.back() == shown && IsWigPiece(piece))
-				return gateInfo.groupId;
-		}
-	}
-	return -1;
-}
-
-std::vector<LeveledListPreviewer::WigEntry> LeveledListPreviewer::OutfitGateWigs(int groupId) {
-	std::vector<WigEntry> wigs;
-	if (!currentOutfit)
-		return wigs;
-	for (size_t i : renderPieceIdx_) {
-		const lldata::OutfitPiece& piece = currentOutfit->pieces[i];
-		if (piece.useAnyPath.empty() || piece.useAnyPath.back().first != groupId)
-			continue;
-		if (std::any_of(wigs.begin(), wigs.end(), [&](const WigEntry& w) { return w.formId == piece.formId; }))
-			continue;
-		if (!IsWigPiece(piece))
-			continue;
-		wigs.push_back({piece.formId, !piece.name.empty() ? piece.name : piece.editorId, groupId, piece.useAnyPath.back().second});
-	}
-	std::stable_sort(wigs.begin(), wigs.end(), [](const WigEntry& a, const WigEntry& b) { return a.variantIdx < b.variantIdx; });
-	return wigs;
-}
-
-void LeveledListPreviewer::RefreshWigChoice() {
-	wigChoiceEntries_.clear();
-	int selection = -1;
-	int gate = FindOutfitWigGate();
-	if (gate >= 0) {
-		wigChoiceEntries_ = OutfitGateWigs(gate);
-		auto group = std::find_if(useAnyGroups_.begin(), useAnyGroups_.end(), [&](const UseAnyGroup& g) { return g.groupId == gate; });
-		int shownVariant = group->variants[group->activeIndex].variantIdx;
-		for (size_t k = 0; k < wigChoiceEntries_.size(); ++k) {
-			if (wigChoiceEntries_[k].variantIdx == shownVariant)
-				selection = static_cast<int>(k);
-		}
+	const bool restoring = restoringSelection_;
+	restoringSelection_ = true;
+	if (found.IsOk()) {
+		wigList_->SelectItem(found);
+		wigList_->EnsureVisible(found);
 	}
 	else {
-		bool defaultOnDisplay = currentOutfit && currentOutfit == npcDefaultOutfit_;
-		for (size_t k = 0; k < npcWigOptions_.size(); ++k) {
-			wigChoiceEntries_.push_back({npcWigOptions_[k].formId, npcWigOptions_[k].label, -1, -1});
-			// The default outfit on display shows the wig of its active variant.
-			if (defaultOnDisplay && !npcWigOptions_[k].path.empty() && IsUseAnyPathActive(npcWigOptions_[k].path))
-				selection = static_cast<int>(k);
-		}
-		if (!defaultOnDisplay)
-			selection = npcWigChoice_;
+		wigList_->UnselectAll();
 	}
-	// Only a variant of the outfit on display shows a wig; the carried one may be covered.
-	bool shownByVariant = gate >= 0 || (currentOutfit && currentOutfit == npcDefaultOutfit_);
-	shownWig_ = shownByVariant && selection >= 0 ? wigChoiceEntries_[selection].formId : 0;
-
-	if (wigChoice_) {
-		wigChoice_->Clear();
-		for (auto& w : wigChoiceEntries_)
-			wigChoice_->Append(wxString::FromUTF8(w.label));
-		wigChoice_->SetSelection(selection);
-		wigChoice_->Enable(wigChoiceEntries_.size() > 1);
-	}
+	restoringSelection_ = restoring;
 }
 
-void LeveledListPreviewer::ApplyNpcWigChoiceToVariants() {
-	if (!currentOutfit)
+void LeveledListPreviewer::OnWigSearchChanged(wxCommandEvent& WXUNUSED(event)) {
+	RefreshWigList();
+}
+
+void LeveledListPreviewer::LoadRememberedNpcWig() {
+	npcWigMode_ = WigMode::Default;
+	npcWigRecord_ = 0;
+	npcWigShown_ = 0;
+	if (currentHeadNpc.first.empty())
 		return;
-	if (currentOutfit == npcDefaultOutfit_) {
-		if (npcWigChoice_ < 0)
+	std::map<std::string, std::string> choices = ReadNpcWigChoices();
+	auto remembered = choices.find(lldata::NpcKeyText(currentHeadNpc));
+	if (remembered == choices.end())
+		return;
+	if (remembered->second == "none") {
+		npcWigMode_ = WigMode::None;
+		return;
+	}
+	// "<record>" or, for a list, "<list>*<the wig shown>"
+	std::string recordKey = remembered->second;
+	std::string shownKey;
+	if (size_t star = recordKey.find('*'); star != std::string::npos) {
+		shownKey = recordKey.substr(star + 1);
+		recordKey.resize(star);
+	}
+	EnsureWigChoices();
+	for (const auto& choice : wigChoices_) {
+		if (data.RecordKeyText(choice.formId) != recordKey)
+			continue;
+		npcWigMode_ = WigMode::Chosen;
+		npcWigRecord_ = choice.formId;
+		npcWigShown_ = choice.type == "LVLI" ? choice.members.front() : choice.formId;
+		for (lldata::FormId member : choice.members) {
+			if (data.RecordKeyText(member) == shownKey)
+				npcWigShown_ = member;
+		}
+		return;
+	}
+	wxLogWarning("LoadRememberedNpcWig: NPC '%s': the remembered wig %s isn't loaded or isn't a wig", lldata::NpcKeyText(currentHeadNpc), remembered->second);
+}
+
+void LeveledListPreviewer::SaveRememberedNpcWig() {
+	if (currentHeadNpc.first.empty())
+		return;
+	std::string value;
+	if (npcWigMode_ == WigMode::None)
+		value = "none";
+	else if (npcWigMode_ == WigMode::Chosen) {
+		value = data.RecordKeyText(npcWigRecord_);
+		if (!value.empty() && npcWigShown_ != npcWigRecord_) {
+			const std::string shown = data.RecordKeyText(npcWigShown_);
+			value = shown.empty() ? std::string() : value + "*" + shown;
+		}
+		if (value.empty()) {
+			wxLogError("SaveRememberedNpcWig: the plugin of the wig %s is unknown; the choice isn't remembered", data.RecordChoiceLabel(npcWigRecord_));
 			return;
-		const auto& path = npcWigOptions_[npcWigChoice_].path;
-		if (!path.empty() && !IsUseAnyPathActive(path)) {
-			applyingNpcWig_ = true;
-			ActivateVariantChain(path.back().first, path.back().second, /*descend*/ true);
-			applyingNpcWig_ = false;
 		}
-		return;
 	}
-
-	// Another outfit: its wig gate shows the remembered wig, else the carried
-	// one, else its first variant (undoing what was shown for another NPC).
-	int gate = FindOutfitWigGate();
-	if (gate < 0)
-		return;
-	std::vector<WigEntry> wigs = OutfitGateWigs(gate);
-	std::string remembered = RememberedNpcWig();
-	auto wig = std::find_if(wigs.begin(), wigs.end(), [&](const WigEntry& w) { return !remembered.empty() && data.RecordKeyText(w.formId) == remembered; });
-	if (wig == wigs.end() && npcWigChoice_ >= 0)
-		wig = std::find_if(wigs.begin(), wigs.end(), [&](const WigEntry& w) { return w.formId == npcWigOptions_[npcWigChoice_].formId; });
-	int target = wig != wigs.end() ? wig->variantIdx : 0;
-	auto group = std::find_if(useAnyGroups_.begin(), useAnyGroups_.end(), [&](const UseAnyGroup& g) { return g.groupId == gate; });
-	if (group->variants[group->activeIndex].variantIdx == target)
-		return;
-	wxLogMessage("ApplyNpcWigChoiceToVariants: outfit '%s' shows variant %d of its wig gate '%s' for NPC '%s'", currentOutfit->name, target, group->label, lldata::NpcKeyText(currentHeadNpc));
-	applyingNpcWig_ = true;
-	ActivateVariantChain(gate, target, /*descend*/ true);
-	applyingNpcWig_ = false;
+	SaveNpcWigChoice(lldata::NpcKeyText(currentHeadNpc), value);
 }
 
-void LeveledListPreviewer::SyncNpcWigChoiceFromVariants() {
-	if (!currentOutfit || currentHeadNpc.first.empty())
+void LeveledListPreviewer::OnWigSelected(wxTreeEvent& event) {
+	if (restoringSelection_)
 		return;
-	lldata::FormId before = shownWig_;
-	RefreshWigChoice();
-	if (applyingNpcWig_ || shownWig_ == 0 || shownWig_ == before)
+	wxTreeItemId id = event.GetItem();
+	auto* d = id.IsOk() ? dynamic_cast<LLTreeItemData*>(wigList_->GetItemData(id)) : nullptr;
+	if (!d)
 		return;
+	WigMode mode = WigMode::Chosen;
+	lldata::FormId record = 0;
+	lldata::FormId shown = 0;
+	switch (d->kind) {
+		case LLTreeItemData::Kind::WigDefault: mode = WigMode::Default; break;
+		case LLTreeItemData::Kind::WigNone: mode = WigMode::None; break;
+		case LLTreeItemData::Kind::Wig: record = shown = d->formId; break;
+		case LLTreeItemData::Kind::WigList: {
+			record = d->formId;
+			auto choice = std::find_if(wigChoices_.begin(), wigChoices_.end(), [&](const lldata::LeveledListData::RecordChoice& c) { return c.formId == record; });
+			if (choice == wigChoices_.end() || choice->members.empty())
+				return;
+			shown = choice->members.front();
+			break;
+		}
+		case LLTreeItemData::Kind::WigListWig:
+			record = d->listFormId;
+			shown = d->formId;
+			break;
+		default: return;
+	}
+	if (mode == npcWigMode_ && record == npcWigRecord_ && shown == npcWigShown_)
+		return;
+	// The outfit's own wigs come back with the default wig.
+	const bool showOutfitWigs = npcWigMode_ != WigMode::Default && mode == WigMode::Default;
+	npcWigMode_ = mode;
+	npcWigRecord_ = record;
+	npcWigShown_ = shown;
+	SaveRememberedNpcWig();
+	wxLogMessage("OnWigSelected: NPC '%s' wears %s", lldata::NpcKeyText(currentHeadNpc), mode == WigMode::Default ? std::string("its default wig") : mode == WigMode::None ? std::string("no wig") : "'" + data.RecordChoiceLabel(shown) + "'");
 
-	// The user activated the variant of another wig: it is the NPC's wig now.
-	auto entry = std::find_if(wigChoiceEntries_.begin(), wigChoiceEntries_.end(), [&](const WigEntry& w) { return w.formId == shownWig_; });
-	std::string label = entry != wigChoiceEntries_.end() ? entry->label : std::string();
-	std::string wigKey = data.RecordKeyText(shownWig_);
-	if (wigKey.empty()) {
-		wxLogError("SyncNpcWigChoiceFromVariants: the plugin of wig '%s' is unknown; the choice isn't remembered", label);
+	if (showOutfitWigs && currentOutfit) {
+		ShowOutfitSelection();
 		return;
 	}
-	SaveNpcWigChoice(lldata::NpcKeyText(currentHeadNpc), wigKey);
-	wxLogMessage("SyncNpcWigChoiceFromVariants: NPC '%s' wears '%s'", lldata::NpcKeyText(currentHeadNpc), label);
-	int carried = CarriedWigIndex();
-	if (carried != npcWigChoice_) {
-		npcWigChoice_ = carried;
-		// The wig worn with other outfits follows.
-		if (currentOutfit != npcDefaultOutfit_)
-			LoadNpcWig();
-	}
-}
-
-void LeveledListPreviewer::OnWigChosen(wxCommandEvent& WXUNUSED(event)) {
-	int sel = wigChoice_ ? wigChoice_->GetSelection() : wxNOT_FOUND;
-	if (sel < 0 || sel >= static_cast<int>(wigChoiceEntries_.size()))
-		return;
-	const WigEntry chosen = wigChoiceEntries_[sel];
-	std::string wigKey = data.RecordKeyText(chosen.formId);
-	if (wigKey.empty())
-		wxLogError("OnWigChosen: the plugin of wig '%s' is unknown; the choice isn't remembered", chosen.label);
-	else
-		SaveNpcWigChoice(lldata::NpcKeyText(currentHeadNpc), wigKey);
-	wxLogMessage("OnWigChosen: NPC '%s' wears '%s'", lldata::NpcKeyText(currentHeadNpc), chosen.label);
-
-	// The carried wig, the outfit's wig gate and the choice follow the remembered wig.
-	npcWigChoice_ = CarriedWigIndex();
 	LoadNpcWig();
 	if (!outfitGameVerts.empty() && !currentPresetName.empty() && currentPresetName != "(none)")
 		ApplyPresetToOutfit(currentPresetName, true);
 
-	// Says which shown piece of the outfit replaces the chosen wig.
+	// Says which shown piece of the outfit takes the chosen wig's place.
 	if (npcWigCovered_) {
 		for (auto& name : outfitShapeNames) {
 			Mesh* m = gls.GetMesh(name);
@@ -3182,49 +3277,252 @@ void LeveledListPreviewer::OnWigChosen(wxCommandEvent& WXUNUSED(event)) {
 			if (std::none_of(slots->second.begin(), slots->second.end(), [&](int slot) { return npcWigSlots_.count(slot) != 0; }))
 				continue;
 			auto armo = shapeArmoName.find(name);
-			std::string by = armo != shapeArmoName.end() ? armo->second : name;
-			if (by != chosen.label)
-				SetStatusText(wxString::Format(_("Wig '%s' is replaced by '%s' of the outfit, which uses the same slots"), wxString::FromUTF8(chosen.label), wxString::FromUTF8(by)));
+			SetStatusText(wxString::Format(_("The wig is replaced by '%s' of the outfit, which uses the same slots"), wxString::FromUTF8(armo != shapeArmoName.end() ? armo->second : name)));
 			break;
 		}
 	}
-
 	RefreshMeshOverlay();
 	gls.RenderOneFrame();
 }
 
-void LeveledListPreviewer::LoadNpcWig() {
-	ClearNpcWig();
-	UpdateNpcWigOptions();
+void LeveledListPreviewer::UpdateNpcDefaultWig() {
+	if (!npcDefaultWigDirty_ && npcDefaultWigNpc_ == currentHeadNpc)
+		return;
+	npcDefaultWigDirty_ = false;
+	npcDefaultWigNpc_ = currentHeadNpc;
+	npcDefaultWig_.reset();
+	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
+	npcDefaultOutfit_ = npc ? data.ResolveNpcDefaultOutfit(*npc) : nullptr;
+	if (!npcDefaultOutfit_)
+		return;
+	// The first wig of the pieces on the first variant of each gate.
+	for (size_t i : SelectPiecesForNpcRace(*npcDefaultOutfit_)) {
+		const lldata::OutfitPiece& piece = npcDefaultOutfit_->pieces[i];
+		if (!IsFirstVariantPath(piece.useAnyPath) || !IsWigPiece(piece))
+			continue;
+		npcDefaultWig_ = WigOption{piece.formId, !piece.name.empty() ? piece.name : piece.editorId, piece.useAnyPath};
+		break;
+	}
+	wxLogMessage("UpdateNpcDefaultWig: NPC '%s': the wig of its default outfit: '%s'", lldata::NpcKeyText(currentHeadNpc), npcDefaultWig_ ? npcDefaultWig_->label : std::string("none"));
+}
 
-	if (!npcDefaultOutfit_ || (currentOutfit && currentOutfit->formId == npcDefaultOutfit_->formId) || npcWigChoice_ < 0) {
-		ApplyNpcWigChoiceToVariants();
-		RefreshWigChoice();
-		ApplyRaceBodyPartVisibility();
+void LeveledListPreviewer::ClearOutfitMeshes() {
+	if (canvas && context)
+		canvas->SetCurrent(*context);
+	ClearNpcWig();
+	for (auto& name : outfitShapeNames)
+		gls.DeleteMesh(name);
+	outfitShapeNames.clear();
+	outfitGameVerts.clear();
+	shapeArmoBodySlots.clear();
+	wigShapes_.clear();
+	useAnyGroups_.clear();
+	shapeUseAnyPath_.clear();
+	variantNifLoadFailures_.clear();
+	loadedOutfitPieces_.clear();
+	renderPieceIdx_.clear();
+	currentOutfit = nullptr;
+	ApplyRaceBodyPartVisibility();
+}
+
+void LeveledListPreviewer::ShowOutfitSelection() {
+	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
+	const lldata::OutfitEntry* outfit = selectedOutfit_ ? selectedOutfit_ : npc ? data.ResolveNpcDefaultOutfit(*npc) : nullptr;
+	if (outfit) {
+		LoadOutfitMeshes(*outfit);
+	}
+	else {
+		ClearOutfitMeshes();
+		if (npc && headShapeNames.empty())
+			SelectNpc(*npc, /*showOutfit*/ false);
+		LoadNpcWig();
+		if (!outfitGameVerts.empty() && !currentPresetName.empty() && currentPresetName != "(none)")
+			ApplyPresetToOutfit(currentPresetName, true);
+		if (npc) {
+			const std::string& name = !npc->fullName.empty() ? npc->fullName : npc->editorId;
+			// "No DOFT" is normal for creatures; a DOFT that doesn't resolve means a plugin is missing.
+			if (npc->defaultOutfitFormIdRaw == 0)
+				SetStatusText(wxString::Format(_("NPC '%s' has no default outfit"), wxString::FromUTF8(name)));
+			else
+				SetStatusText(wxString::Format(_("NPC '%s' default outfit unresolvable (defined in '%s')"), wxString::FromUTF8(name), wxString::FromUTF8(npc->defaultOutfitSourcePlugin)));
+		}
+	}
+
+	// The selected outfit's variants
+	wxTreeItemId selection = outfitList ? outfitList->GetSelection() : wxTreeItemId();
+	auto* d = selection.IsOk() ? dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(selection)) : nullptr;
+	if (d && (d->kind == LLTreeItemData::Kind::Outfit || d->kind == LLTreeItemData::Kind::DefaultOutfit)) {
+		PopulateVariantSubtree(outfitList, selection);
+		outfitList->Expand(selection);
+	}
+	UpdateBodyTexturesButton();
+	RefreshMeshOverlay();
+	gls.RenderOneFrame();
+}
+
+void LeveledListPreviewer::OnSaveOutfit(wxCommandEvent& WXUNUSED(event)) {
+	if (currentHeadNpc.first.empty() || !data.FindNpc(currentHeadNpc)) {
+		wxMessageBox(_("Select an NPC first."), _("Save as Default Outfit"), wxICON_INFORMATION, this);
+		return;
+	}
+	// Everything the editor saves goes into the output mod; it is read with the load order.
+	if (data.OutputPluginPath().empty()) {
+		if (!EditOutputMod(this, DataPath()))
+			return;
+		LoadESPFile(lastESPFilepath);
+	}
+	const lldata::NPCEntry* npc = data.FindNpc(currentHeadNpc);
+	if (!npc) {
+		wxLogError("Save as default outfit: the NPC %s isn't loaded any more", lldata::NpcKeyText(currentHeadNpc));
 		return;
 	}
 
-	// The wig's pieces are all pieces of its ARMO on its path for the NPC's race.
-	const WigOption& wig = npcWigOptions_[npcWigChoice_];
-	int loadedCount = 0;
-	for (size_t i : SelectPiecesForNpcRace(*npcDefaultOutfit_)) {
-		if (npcDefaultOutfit_->pieces[i].formId != wig.formId || npcDefaultOutfit_->pieces[i].useAnyPath != wig.path)
-			continue;
-		// The gates of the default outfit don't exist in the outfit on display.
-		lldata::OutfitPiece piece = npcDefaultOutfit_->pieces[i];
-		piece.useAnyPath.clear();
-		wxLogMessage("LoadNpcWig: NPC '%s' keeps '%s' of its default outfit", lldata::NpcKeyText(currentHeadNpc), piece.name);
-		npcWigSlots_.insert(piece.bodySlots.begin(), piece.bodySlots.end());
-		LoadOutfitPieceShapes(piece, npcWigShapeNames_, "_wig_", loadedCount, [this]() { return !npcWigCovered_; });
+	// The shown outfit with the shown wig: a chosen wig (or no wig) replaces the
+	// outfit's items that are wigs; with the default wig, another outfit gets
+	// the wig items of the NPC's default outfit while the NPC shows that wig.
+	const lldata::FormId clothing = selectedOutfit_ ? selectedOutfit_->formId : npc->defaultOutfitFormId;
+	std::vector<lldata::FormId> wigItems;
+	std::set<lldata::FormId> dropItems;
+	if (npcWigMode_ == WigMode::Default) {
+		if (!selectedOutfit_ || selectedOutfit_->formId == npc->defaultOutfitFormId) {
+			SetStatusText(_("Nothing to save: the NPC shows its own default outfit and wig"));
+			return;
+		}
+		if (!npcWigShapeNames_.empty() && !npcWigCovered_) {
+			for (lldata::FormId item : data.OutfitItems(npc->defaultOutfitFormId)) {
+				if (IsWigItem(item, /*hairPieces*/ false))
+					wigItems.push_back(item);
+			}
+		}
 	}
-	for (auto& name : npcWigShapeNames_) {
-		Mesh* m = gls.GetMesh(name);
-		if (m && m->bVisible)
-			npcWigDisplayShapes_.push_back(name);
+	else {
+		if (npcWigMode_ == WigMode::Chosen)
+			wigItems.push_back(npcWigRecord_);
+		for (lldata::FormId item : data.OutfitItems(clothing)) {
+			if (IsWigItem(item, /*hairPieces*/ true))
+				dropItems.insert(item);
+		}
+	}
+	if (clothing == 0 && wigItems.empty()) {
+		wxMessageBox(_("Choose an outfit or a wig first."), _("Save as Default Outfit"), wxICON_INFORMATION, this);
+		return;
 	}
 
-	ApplyNpcWigChoiceToVariants();
-	RefreshWigChoice();
+	std::vector<lldata::NpcKey> keys{currentHeadNpc};
+	if (saveAllListedCheck_ && saveAllListedCheck_->GetValue()) {
+		keys.clear();
+		for (size_t index : filteredNpcIndices) {
+			if (index < data.GetNPCs().size())
+				keys.push_back(data.GetNPCs()[index].Key());
+		}
+		if (keys.size() > 1 &&
+			wxMessageBox(wxString::Format(_("Give all %zu listed NPCs this outfit?"), keys.size()), _("Save as Default Outfit"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
+			return;
+	}
+
+	// Wigs the outfit keeps: nested in its leveled lists, which a new outfit can't change.
+	std::vector<std::string> keptWigs;
+	if (npcWigMode_ != WigMode::Default) {
+		std::vector<lldata::FormId> kept;
+		for (lldata::FormId item : data.OutfitItems(clothing)) {
+			if (!dropItems.count(item))
+				kept.push_back(item);
+		}
+		const lldata::OutfitEntry rest = data.BuildOutfitFromItems(kept, std::string());
+		for (const auto& piece : rest.pieces) {
+			const std::string label = !piece.name.empty() ? piece.name : piece.editorId;
+			if (ModelHairShare(piece, piece.nifPath) > 0.0f && std::find(keptWigs.begin(), keptWigs.end(), label) == keptWigs.end())
+				keptWigs.push_back(label);
+		}
+	}
+
+	lldata::LeveledListData::OutfitSaveResult result;
+	std::string error;
+	{
+		wxBusyCursor wait;
+		if (!data.SaveNpcOutfit(keys, clothing, wigItems, dropItems, Config["AppDir"] + "/PluginBackups", result, error)) {
+			wxMessageBox(wxString::Format(_("The outfit wasn't saved:\n%s"), wxString::FromUTF8(error)), _("Save as Default Outfit"), wxICON_ERROR, this);
+			return;
+		}
+	}
+	std::string summary = keys.size() == 1 ? npc->displayName + " got the shown outfit as default outfit" : std::to_string(result.changed) + " NPCs got the shown outfit as default outfit";
+	if (!result.skipped.empty()) {
+		summary += "; " + std::to_string(result.skipped.size()) + " skipped";
+		wxString reasons;
+		for (size_t i = 0; i < result.skipped.size() && i < 15; ++i)
+			reasons += wxString::FromUTF8(result.skipped[i]) + "\n";
+		if (result.skipped.size() > 15)
+			reasons += wxString::Format(_("... and %zu more (see the log)"), result.skipped.size() - 15);
+		wxMessageBox(wxString::Format(_("%zu NPCs got the outfit, %zu were skipped\n\n%s"), result.changed, result.skipped.size(), reasons), _("Save as Default Outfit"), wxICON_WARNING, this);
+	}
+	if (!keptWigs.empty()) {
+		std::string names;
+		for (auto& name : keptWigs)
+			names += (names.empty() ? "" : ", ") + name;
+		summary += "; the outfit keeps the wigs of its leveled lists: " + names;
+		wxLogWarning("Save as default outfit: the outfit keeps wigs nested in its leveled lists: %s", names);
+	}
+
+	// The saved NPCs wear their new default outfit and its wig.
+	for (const lldata::NpcKey& key : keys)
+		SaveNpcWigChoice(lldata::NpcKeyText(key), std::string());
+	npcDefaultWigDirty_ = true;
+	selectedOutfit_ = nullptr;
+	Config.SetValue("LLPreviewer/LastOutfit", std::string());
+	LoadRememberedNpcWig();
+	SelectWigListEntry();
+	if (outfitList) {
+		wxTreeItemIdValue cookie;
+		wxTreeItemId first = outfitList->GetFirstChild(outfitList->GetRootItem(), cookie);
+		const bool restoring = restoringSelection_;
+		restoringSelection_ = true;
+		if (first.IsOk())
+			outfitList->SelectItem(first);
+		restoringSelection_ = restoring;
+	}
+	ShowOutfitSelection();
+	SetStatusText(wxString::FromUTF8(summary));
+}
+
+void LeveledListPreviewer::LoadNpcWig() {
+	ClearNpcWig();
+	UpdateNpcDefaultWig();
+
+	// The chosen wig, or with the default wig the one of the default outfit
+	// while another outfit is on display.
+	const lldata::OutfitEntry* source = nullptr;
+	lldata::FormId wigArmo = 0;
+	std::vector<std::pair<int, int>> path;
+	if (npcWigMode_ == WigMode::Chosen && npcWigShown_ != 0) {
+		npcWigSource_ = data.BuildOutfitFromItems({npcWigShown_}, data.RecordChoiceLabel(npcWigShown_));
+		source = &*npcWigSource_;
+		wigArmo = npcWigShown_;
+	}
+	else if (npcWigMode_ == WigMode::Default && npcDefaultWig_ && npcDefaultOutfit_ && !(currentOutfit && currentOutfit->formId == npcDefaultOutfit_->formId)) {
+		source = npcDefaultOutfit_;
+		wigArmo = npcDefaultWig_->formId;
+		path = npcDefaultWig_->path;
+	}
+
+	if (source) {
+		// The wig's pieces are all pieces of its ARMO on its path for the NPC's race.
+		int loadedCount = 0;
+		for (size_t i : SelectPiecesForNpcRace(*source)) {
+			if (source->pieces[i].formId != wigArmo || source->pieces[i].useAnyPath != path)
+				continue;
+			// The gates of the wig's outfit don't exist in the outfit on display.
+			lldata::OutfitPiece piece = source->pieces[i];
+			piece.useAnyPath.clear();
+			wxLogMessage("LoadNpcWig: NPC '%s' wears '%s'%s", lldata::NpcKeyText(currentHeadNpc), piece.name, npcWigMode_ == WigMode::Default ? " of its default outfit" : "");
+			npcWigSlots_.insert(piece.bodySlots.begin(), piece.bodySlots.end());
+			LoadOutfitPieceShapes(piece, npcWigShapeNames_, "_wig_", loadedCount, [this]() { return !npcWigCovered_; });
+		}
+		for (auto& name : npcWigShapeNames_) {
+			Mesh* m = gls.GetMesh(name);
+			if (m && m->bVisible)
+				npcWigDisplayShapes_.push_back(name);
+		}
+	}
 	ApplyRaceBodyPartVisibility();
 }
 
@@ -3455,7 +3753,6 @@ void LeveledListPreviewer::SwitchUseAnyVariant(size_t groupIdx, int newVariantId
 
 	// Use exactly the same algorithm as initial load for re-calculating slots and visibility
 	UpdateActiveSlotsAndVisibility();
-	SyncNpcWigChoiceFromVariants();
 
 	gls.RenderOneFrame();
 	RefreshMeshOverlay();
@@ -3536,7 +3833,6 @@ void LeveledListPreviewer::ActivateVariantChain(int groupId, int variantIdx, boo
 
 	ApplyUseAnyVisibility();
 	UpdateActiveSlotsAndVisibility();
-	SyncNpcWigChoiceFromVariants();
 	gls.RenderOneFrame();
 	RefreshMeshOverlay();
 }
@@ -3849,7 +4145,7 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 	// Try to pre-load .tri file for this piece NIF
 	TriFile* pieceTri = GetOrLoadTriFile(piecePath);
 
-	bool isWig = IsWigModel(piece, nif);
+	const bool isHair = OnlyHairSlots(piece.bodySlots) && HairTintShare(nif) > 0.0f;
 
 	std::vector<std::pair<NiShape*, Mesh*>> modelMeshes;
 	for (auto& shapeName : nif.GetShapeNames()) {
@@ -3860,7 +4156,7 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		lighting_.SetShapeFlags(m->shapeName, GameLighting::ReadShapeFlags(nif, nif.FindBlockByName<NiShape>(shapeName)));
 
 		outfitShapeNifName_[m->shapeName] = shapeName;
-		if (isWig)
+		if (isHair)
 			wigShapes_.insert(m->shapeName);
 
 		// Vertex colors
@@ -4018,6 +4314,9 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		if (slot >= 30 && slot < 62)
 			item.bipedSlots |= 1u << (slot - 30);
 	}
+	// The actor doesn't wear the outfit's hair pieces while a wig chosen for the NPC (or no wig) replaces them.
+	if (isHair && &shapeNames == &outfitShapeNames)
+		worn = [this, outfitWorn = std::move(worn)]() { return npcWigMode_ == WigMode::Default && outfitWorn(); };
 	actorAnim_.RegisterModel(nif, piecePath, ActorAnimation::ModelKind::Armor, modelMeshes, std::move(worn), item, data.EngineFormId(piece.formId));
 }
 
@@ -4478,6 +4777,10 @@ void LeveledListPreviewer::OnClose(wxCloseEvent& WXUNUSED(event)) {
 	}
 	if (splitter)
 		Config.SetValue("LLPreviewer/SashPos", splitter->GetSashPosition());
+	if (listSplitter_ && listSplitter2_) {
+		Config.SetValue("LLPreviewer/NpcBoxSash", listSplitter_->GetSashPosition());
+		Config.SetValue("LLPreviewer/WigBoxSash", listSplitter2_->GetSashPosition());
+	}
 	if (outfitList) {
 		// Persist selected outfit name (column widths no longer apply — the
 		// outfit list is now a wxTreeCtrl).

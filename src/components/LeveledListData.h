@@ -19,6 +19,7 @@
 
 namespace esp {
 class ESPReader;
+class PluginEditor;
 }
 
 namespace lldata {
@@ -182,14 +183,6 @@ struct EnginePlugin {
 	bool official = false;	 // a base game master or a Creation Club plugin of Skyrim.ccc
 };
 
-/// A plugin that can take an NPC's override (see LeveledListData::GetNpcSkinEditInfo).
-struct OverrideTarget {
-	std::string name;		  // file name
-	std::string path;		  // full path
-	bool holdsNpc = false;	  // the plugin has the NPC's winning record
-	std::vector<std::string> missingMasters; // masters the plugin gets
-};
-
 /// What the body texture editor needs to know about an NPC.
 struct NpcSkinEditInfo {
 	std::string error;			  // why the NPC's skin can't be edited; empty if it can
@@ -197,8 +190,9 @@ struct NpcSkinEditInfo {
 	std::string skinText;		  // the skin ARMO the NPC wears: "EditorID [plugin]"
 	bool female = false;		  // the skin texture of this sex is set (ARMA NAM1, else NAM0)
 	std::array<bool, 3> hasPart{}; // body / hands / feet: the skin has an ARMA for the NPC's race
-	std::vector<OverrideTarget> targets; // load order plugins that can take the override
-	std::vector<std::string> excluded;	 // later plugins that can't, with the reason
+	std::string outputError;	  // why the output plugin can't take the override; empty if it can
+	bool outputHoldsNpc = false;  // the output plugin has the NPC's winning record
+	std::string faceGenNif;		  // the NPC's FaceGen NIF (data-relative); empty if there is none
 };
 
 /// New texture sets for an NPC's skin. TX00-TX07 per body part (body, hands,
@@ -286,6 +280,23 @@ public:
 
 	/// Get the loaded ESP filename; empty when the load order alone is loaded.
 	const std::string& GetFilename() const { return espFilename; }
+
+	/// The output mod: a folder laid out like the Data folder that everything
+	/// the editor creates goes into, the output plugin (a file name) in it and
+	/// whether a new output plugin is ESL-flagged. Loose files and plugins of
+	/// the folder win over the Data folder's; the output plugin is loaded
+	/// after the load order unless the load order has it. Takes effect with
+	/// the next LoadESP() / LoadLoadOrder().
+	void SetOutputMod(const std::string& folder, const std::string& pluginName, bool light);
+	const std::string& GetOutputModPath() const { return outputModPath; }
+	const std::string& GetOutputPluginName() const { return outputPluginName; }
+	/// The output plugin's path in the output mod; empty if no output mod is set.
+	std::string OutputPluginPath() const;
+
+	/// The NPC's FaceGen NIF as the previewer shows it (data-relative): the
+	/// one of the plugin that defines the NPC, else the one of the latest
+	/// plugin with a record of the NPC that has one. Empty if there is none.
+	std::string FindFaceGenNif(const NPCEntry& npc) const;
 
 	/// Resolve body/hands/feet NIF paths for an NPC's WNAM (skin armor FormID).
 	/// Returns relative paths (e.g. "meshes/actors/character/character assets/femalebody_1.nif")
@@ -375,6 +386,7 @@ public:
 		FormId remappedRace = 0;  // RNAM remapped to global plugin-space (0 if no race override)
 		std::string sourcePlugin; // Full path to the ESP that defines this NPC override (load-order winner)
 		bool traitsFromTemplate = false; // TPLT with Use Traits: the engine takes race, sex and skin from the template
+		bool inventoryFromTemplate = false; // TPLT with Use Inventory: the engine takes the inventory and default outfit from the template
 	};
 
 	/// Load every plugin of the active load order (GetEngineLoadOrder) that
@@ -398,15 +410,57 @@ public:
 	NpcSkinEditInfo GetNpcSkinEditInfo(const NpcKey& npc);
 
 	/// Gives the NPC a skin with the changed texture sets and stores it with
-	/// the NPC's override in the plugin at `targetPath`: an existing plugin of
-	/// GetNpcSkinEditInfo().targets, or a new plugin (`create`, ESL-flagged
-	/// with `light`). An existing plugin is copied into `backupDir` first.
-	/// Updates the caches. False with `error` set if nothing was written.
-	bool SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change, const std::string& targetPath, bool create, bool light, const std::string& backupDir, std::string& error);
+	/// the NPC's override in the output plugin (created if it doesn't exist).
+	/// An existing output plugin is copied into `backupDir` first. Updates
+	/// the caches. False with `error` set if nothing was written.
+	bool SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change, const std::string& backupDir, std::string& error);
 
-	/// Appends a plugin to Plugins.txt as active (after copying Plugins.txt
-	/// into `backupDir`). False with `error` set if Plugins.txt wasn't changed.
-	bool ActivatePlugin(const std::string& pluginName, const std::string& backupDir, std::string& error);
+	/// A record the outfit editor offers.
+	struct RecordChoice {
+		FormId formId = 0;
+		std::string type;	// "LVLI", "OTFT", "ARMO"
+		std::string label; // "EditorID [plugin]" (ARMO: "Name (EditorID) [plugin]")
+		std::vector<FormId> members; // GetWigChoices() LVLI: its armors (HairSlotListArmors())
+	};
+	/// The leveled lists and outfits an NPC's clothing can come from, sorted by label.
+	std::vector<RecordChoice> GetOutfitChoices() const;
+	/// The armors on the hair slots only (31 / 41) and the leveled lists made of
+	/// nothing else (HairSlotListArmors()), sorted by label: the records an NPC's
+	/// wig can come from. Whether their models are wigs is the previewer's test.
+	std::vector<RecordChoice> GetWigChoices() const;
+	/// The armors a leveled list holds, its nested lists' included, in the order
+	/// of the entries, each once; empty if one of them isn't an armor on the hair
+	/// slots only or an entry isn't a loaded armor or leveled list.
+	std::vector<FormId> HairSlotListArmors(FormId lvli) const;
+	/// The items an NPC's outfit made of `clothing` lists: an OTFT's items, else
+	/// the record itself (LVLI, ARMO); empty for 0.
+	std::vector<FormId> OutfitItems(FormId clothing) const;
+	/// The label of a cached LVLI, OTFT or ARMO as the choices have it; empty if it isn't cached.
+	std::string RecordChoiceLabel(FormId formId) const;
+	/// An outfit listing `items`, as the previewer shows outfits.
+	OutfitEntry BuildOutfitFromItems(const std::vector<FormId>& items, const std::string& name) const;
+	/// The outfit made of `clothing` (OutfitItems()) and `wig` (0 for none).
+	OutfitEntry BuildOutfitPreview(FormId clothing, FormId wig) const;
+	struct OutfitSaveResult {
+		size_t changed = 0;
+		std::vector<std::string> skipped; // "NPC: reason"
+	};
+	/// Gives the NPCs a default outfit (DOFT) made of the items of `clothing`
+	/// (OutfitItems(); 0 for none) without `dropItems`, followed by `wigItems`
+	/// (LVLIs or ARMOs): the OTFT `clothing` itself when nothing is dropped or
+	/// added, else a new OTFT of the output plugin listing these items (an equal
+	/// one of the output plugin is reused). The NPCs' overrides go into the
+	/// output plugin; NPCs that can't take it are skipped with the reason. False
+	/// with `error` set if nothing was written.
+	bool SaveNpcOutfit(const std::vector<NpcKey>& keys, FormId clothing, const std::vector<FormId>& wigItems, const std::set<FormId>& dropItems, const std::string& backupDir, OutfitSaveResult& result, std::string& error);
+
+	/// Writes a copy of the NPC's FaceGen NIF (FindFaceGenNif()) into the
+	/// output mod, at the path the game reads for the NPC, with the textures
+	/// of its head (the shapes with the FaceTint shader) replaced:
+	/// `replacements` maps texture paths as a TXST stores them, in lower case,
+	/// to their new paths. An existing copy is backed up into `backupDir`
+	/// first. False with `error` set if nothing was written.
+	bool SaveNpcFaceGen(const NpcKey& npc, const std::map<std::string, std::string>& replacements, const std::string& backupDir, std::string& error);
 
 	/// The active load order the way the engine loads it: the base game's
 	/// masters, the Creation Club plugins of Skyrim.ccc, the active plugins of
@@ -502,6 +556,8 @@ private:
 	/// across all builds in a single LoadESP cycle so Use Any group IDs are
 	/// globally unique; `outPieces` / `outUnresolved` receive build statistics.
 	OutfitEntry BuildOutfitFromOtft(FormId otftId, int& groupCounter, int* outPieces = nullptr, int* outUnresolved = nullptr) const;
+	/// The same for an OTFT record that needn't be in the cache.
+	OutfitEntry BuildOutfit(const struct CachedOTFT& otft, FormId otftId, int& groupCounter, int* outPieces = nullptr, int* outUnresolved = nullptr) const;
 
 	std::vector<OutfitEntry> outfits;
 	std::vector<NPCEntry> npcs;
@@ -540,12 +596,23 @@ private:
 		FormId doft = 0;
 		uint32_t doftRaw = 0;
 		bool traitsFromTemplate = false;
+		bool inventoryFromTemplate = false;
 	};
 	std::map<NpcKey, std::vector<NpcRecordInfo>> npcRecords;
 	// Global plugin index by lower-case file name, for espMasters, the main ESP and dynamicMasters.
 	std::unordered_map<std::string, uint16_t> pluginIndexByName;
-	// Plugins SaveNpcSkin() created (lower-case file names); until they are in the load order they come after it.
-	std::unordered_set<std::string> createdPlugins;
+	// The output mod (SetOutputMod()): folder with a trailing separator, output plugin file name.
+	std::string outputModPath;
+	std::string outputPluginName;
+	bool outputLight = true;
+	/// A loose file of the output mod or the Data folder (case-insensitive), the output mod's first; empty if there is none.
+	std::string ResolveLooseFile(const std::string& relativePath) const;
+	/// Loads the output plugin after the load order if it exists and the load order doesn't have it.
+	void LoadOutputPlugin();
+	/// Opens the output plugin for writing, or starts it (`create`) if it doesn't exist yet.
+	bool OpenOutputPlugin(esp::PluginEditor& target, bool& create, std::string& error);
+	/// The global plugin slot of the output plugin after it was saved (a new slot if it wasn't loaded).
+	uint16_t OutputPluginSlot();
 	// Slots from this one on are no plugins: a FormID whose master the
 	// remapping didn't find gets slot 0xFF00 | its file index.
 	static constexpr uint16_t kUnmappedSlotBase = 0xFF00;

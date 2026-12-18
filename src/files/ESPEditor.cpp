@@ -336,6 +336,7 @@ const std::map<std::string, Layout>& Layouts() {
 		  {"DATA", Field::None},
 		  {"DNAM", Field::None},
 		  {"TNAM", Field::FormId}}},
+		{"OTFT", {{"EDID", Field::None}, {"INAM", Field::FormIdArray}}},
 		{"NPC_",
 		 {{"EDID", Field::None},
 		  {"VMAD", Field::Scripts},
@@ -853,6 +854,17 @@ bool PluginEditor::Save(const std::string& path, std::string& error) {
 		}
 	}
 	std::error_code ec;
+	// A file with more than one hard link (deployed by a mod manager) is overwritten in place, so all its links see the change.
+	if (std::filesystem::exists(target, ec) && std::filesystem::hard_link_count(target, ec) > 1) {
+		std::ofstream file(target, std::ios::binary | std::ios::trunc);
+		const bool written = file && file.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size())) && file.flush();
+		std::filesystem::remove(temp, ec);
+		if (!written) {
+			error = "can't overwrite " + path;
+			return false;
+		}
+		return true;
+	}
 	std::filesystem::rename(temp, target, ec);
 	if (ec) {
 		error = "can't replace " + path + ": " + ec.message();

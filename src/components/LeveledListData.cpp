@@ -269,9 +269,73 @@ bool LeveledListData::FindLoadedPlugin(const std::string& pluginName, uint16_t& 
 }
 
 std::string LeveledListData::PluginPath(const std::string& pluginName) const {
-	if (baseDataPath.empty() || pluginName.empty())
+	if (pluginName.empty())
+		return {};
+	if (!outputModPath.empty()) {
+		std::string path = ResolveCaseInsensitive(outputModPath, pluginName);
+		if (!path.empty())
+			return path;
+	}
+	if (baseDataPath.empty())
 		return {};
 	return ResolveCaseInsensitive(baseDataPath, pluginName);
+}
+
+void LeveledListData::SetOutputMod(const std::string& folder, const std::string& pluginName, bool light) {
+	outputModPath = folder;
+	if (!outputModPath.empty() && outputModPath.back() != '/' && outputModPath.back() != '\\')
+		outputModPath += '/';
+	outputPluginName = pluginName;
+	outputLight = light;
+}
+
+std::string LeveledListData::OutputPluginPath() const {
+	return outputModPath.empty() || outputPluginName.empty() ? std::string() : outputModPath + outputPluginName;
+}
+
+std::string LeveledListData::ResolveLooseFile(const std::string& relativePath) const {
+	for (const std::string* base : {&outputModPath, &baseDataPath}) {
+		if (base->empty())
+			continue;
+		std::string path = *base + relativePath;
+		if (wxFileName::FileExists(wxString::FromUTF8(path)))
+			return path;
+		path = ResolveCaseInsensitive(*base, relativePath);
+		if (!path.empty())
+			return path;
+	}
+	return {};
+}
+
+void LeveledListData::LoadOutputPlugin() {
+	const std::string path = OutputPluginPath();
+	if (path.empty() || !wxFileName::FileExists(wxString::FromUTF8(path)))
+		return;
+	uint16_t globalIdx = 0;
+	if (FindLoadedPlugin(outputPluginName, globalIdx))
+		return; // the load order has it
+	wxLogMessage("LeveledListData: the output plugin %s is not in the active load order; it is loaded after it", outputPluginName);
+	EnsureDynamicMaster(path, /*masterLoadDepth*/ 0, /*noClobber*/ false);
+}
+
+std::string LeveledListData::FindFaceGenNif(const NPCEntry& npc) const {
+	auto faceGenPath = [](const std::string& plugin, uint32_t formId) {
+		char id[16];
+		std::snprintf(id, sizeof(id), "%08X", formId & 0x00FFFFFFu);
+		return "meshes/actors/character/FaceGenData/FaceGeom/" + plugin + "/" + id + ".nif";
+	};
+	const std::string native = faceGenPath(npc.plugin, static_cast<uint32_t>(npc.formId));
+	if (!ResolveNifPath(native).empty())
+		return native;
+	// Override plugins, the latest first: the Creation Kit writes FaceGen under the plugin that changed the face.
+	for (auto it = npc.overrides.rbegin(); it != npc.overrides.rend(); ++it) {
+		if (it->first == npc.plugin)
+			continue;
+		const std::string path = faceGenPath(it->first, it->second);
+		if (!ResolveNifPath(path).empty())
+			return path;
+	}
+	return {};
 }
 
 template<typename Remap>
@@ -298,6 +362,7 @@ void LeveledListData::CollectNpcRecords(const esp::ESPReader& reader, const std:
 		info.doftRaw = npc.defaultOutfitFormId;
 		info.doft = npc.defaultOutfitFormId != 0 ? remap(npc.defaultOutfitFormId) : 0;
 		info.traitsFromTemplate = npc.templateFormId != 0 && (npc.templateFlags & 0x0001) != 0;
+		info.inventoryFromTemplate = npc.templateFormId != 0 && (npc.templateFlags & 0x0100) != 0;
 
 		auto& records = npcRecords[NpcKeyOf(npc.formId, reader.GetMasters(), filepath)];
 		auto same = std::find_if(records.begin(), records.end(), [&](const NpcRecordInfo& r) { return ToLower(r.plugin) == ToLower(pluginName); });
@@ -362,7 +427,7 @@ void LeveledListData::BuildNpcList() {
 		const std::string& shownName = !entry.fullName.empty() ? entry.fullName : entry.editorId;
 		entry.displayName = shownName + " (" + entry.plugin + ", " + entry.editorId + ")";
 
-		npcSkinOverrides[key] = {winner.wnam, winner.race, winner.path, winner.traitsFromTemplate};
+		npcSkinOverrides[key] = {winner.wnam, winner.race, winner.path, winner.traitsFromTemplate, winner.inventoryFromTemplate};
 		npcs.push_back(std::move(entry));
 	}
 
@@ -681,7 +746,12 @@ OutfitEntry LeveledListData::BuildOutfitFromOtft(FormId otftId, int& groupCounte
 		return entry;
 	}
 
-	const auto& otft = otftIt->second;
+	return BuildOutfit(otftIt->second, otftId, groupCounter, outPieces, outUnresolved);
+}
+
+OutfitEntry LeveledListData::BuildOutfit(const CachedOTFT& otft, FormId otftId, int& groupCounter, int* outPieces, int* outUnresolved) const {
+	OutfitEntry entry;
+	entry.formId = otftId;
 	entry.editorId = otft.editorId;
 	entry.name = otft.editorId;
 	entry.sourcePlugin = otft.sourcePlugin;
@@ -1108,7 +1178,6 @@ void LeveledListData::ResetCaches() {
 	dynamicMasters.clear();
 	espMasters.clear();
 	pluginIndexByName.clear();
-	createdPlugins.clear();
 	espFilename.clear();
 	mainEspArmoIds.clear();
 	mainEspArmaIds.clear();
@@ -1188,6 +1257,7 @@ bool LeveledListData::LoadLoadOrder() {
 		++loaded;
 	}
 	wxLogMessage("LeveledListData: Load order: loaded %zu/%zu plugins: %zu ARMOs, %zu ARMAs in cache", loaded, espMasters.size(), armoCache.size(), armaCache.size());
+	LoadOutputPlugin();
 
 	BuildOutfitList(espMasters.size(), loaded);
 	BuildNpcList();
@@ -1448,6 +1518,7 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 	// overrides that REMOVE entries from a vanilla LVLI take effect on the
 	// initial outfit list rather than producing a stale set.
 	LoadAllActivePlugins();
+	LoadOutputPlugin();
 
 	BuildOutfitList(masters.size(), static_cast<size_t>(mastersLoaded));
 	BuildNpcList();
@@ -1736,13 +1807,8 @@ std::string LeveledListData::ResolveNifPath(const std::string& relativePath) con
 	if (relativePath.empty())
 		return {};
 
-	// Try loose file first (exact case)
-	std::string fullPath = baseDataPath + relativePath;
-	if (wxFileName::FileExists(fullPath))
-		return fullPath;
-
-	// Try loose file with case-insensitive resolution (needed on Linux)
-	std::string resolved = ResolveCaseInsensitive(baseDataPath, relativePath);
+	// Try loose files first: the output mod's, then the Data folder's (case-insensitive, needed on Linux)
+	std::string resolved = ResolveLooseFile(relativePath);
 	if (!resolved.empty())
 		return resolved;
 
@@ -1764,9 +1830,7 @@ bool LeveledListData::ReadGameFile(const std::string& relativePath, std::vector<
 	if (relativePath.empty())
 		return false;
 
-	std::string loosePath = baseDataPath + relativePath;
-	if (!wxFileName::FileExists(loosePath))
-		loosePath = ResolveCaseInsensitive(baseDataPath, relativePath);
+	std::string loosePath = ResolveLooseFile(relativePath);
 	if (!loosePath.empty()) {
 		std::ifstream file(loosePath, std::ios::binary);
 		if (file) {

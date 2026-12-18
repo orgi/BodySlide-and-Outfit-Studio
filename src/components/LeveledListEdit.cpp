@@ -8,15 +8,19 @@
 #include "../files/ESPEditor.h"
 #include "../files/ESPReader.h"
 
+#include <NifFile.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <sstream>
 
 #include <wx/log.h>
 
@@ -207,35 +211,61 @@ bool RemapToTarget(SourceRecord& source, const esp::PluginEditor& target, std::s
 	return true;
 }
 
-// Flags, masters and top-level group labels of a plugin, without reading its records.
-bool ReadPluginOutline(const std::string& path, uint32_t& flags, std::vector<std::string>& masters, std::set<std::string>& labels) {
-	std::ifstream file(std::filesystem::path(path), std::ios::binary);
-	uint8_t header[24];
-	if (!file.read(reinterpret_cast<char*>(header), sizeof(header)) || std::memcmp(header, "TES4", 4) != 0)
+// Reads the NPC's winning record for a copy in the output plugin, with
+// `field` cleared (the editor sets it), and adds the masters the copy needs.
+bool ReadNpcCopy(SourceReader& sources,
+				 const std::string& winnerPath,
+				 const std::string& definingPlugin,
+				 uint32_t localId,
+				 const char* field,
+				 SourceRecord& copy,
+				 PluginNames& needed,
+				 std::string& error) {
+	if (!sources.Read(winnerPath, "NPC_", definingPlugin, localId, copy, error))
 		return false;
-	uint32_t size = 0;
-	std::memcpy(&size, header + 4, 4);
-	std::memcpy(&flags, header + 8, 4);
-	std::vector<uint8_t> data(size);
-	if (!file.read(reinterpret_cast<char*>(data.data()), size))
+	for (auto& sr : copy.record.subrecords) {
+		if (sr.type == field && sr.data.size() >= 4)
+			std::memset(sr.data.data(), 0, 4);
+	}
+	if (!CollectPlugins(copy, needed, error))
 		return false;
-	for (size_t pos = 0; pos + 6 <= data.size();) {
-		uint16_t length = 0;
-		std::memcpy(&length, &data[pos + 4], 2);
-		if (std::memcmp(&data[pos], "MAST", 4) == 0 && pos + 6 + length <= data.size())
-			masters.emplace_back(reinterpret_cast<const char*>(&data[pos + 6]), std::find(data.begin() + pos + 6, data.begin() + pos + 6 + length, 0) - (data.begin() + pos + 6));
-		pos += 6 + length;
-	}
-	while (file.read(reinterpret_cast<char*>(header), sizeof(header))) {
-		if (std::memcmp(header, "GRUP", 4) != 0)
-			return false;
-		std::memcpy(&size, header + 4, 4);
-		if (size < sizeof(header))
-			return false;
-		labels.emplace(reinterpret_cast<const char*>(header + 8), 4);
-		file.seekg(size - sizeof(header), std::ios::cur);
-	}
+	needed.emplace(Lower(definingPlugin), definingPlugin);
 	return true;
+}
+
+// Writes the NPC's override with `field` set to `value`: the target's own
+// record of the NPC changed (`holdsNpc`) or the copy ReadNpcCopy() read.
+bool WriteNpcOverride(esp::PluginEditor& target,
+					  bool holdsNpc,
+					  SourceRecord& copy,
+					  const std::string& definingPlugin,
+					  uint32_t localId,
+					  const char* field,
+					  uint32_t value,
+					  uint32_t& formId,
+					  std::string& error) {
+	const int fileIndex = target.FileIndex(definingPlugin);
+	if (fileIndex < 0) {
+		error = target.FileName() + " lacks the master " + definingPlugin;
+		return false;
+	}
+	formId = (static_cast<uint32_t>(fileIndex) << 24) | (localId & 0x00FFFFFFu);
+	esp::Record record;
+	if (holdsNpc) {
+		if (!target.GetRecord("NPC_", formId, record, error)) {
+			if (error.empty())
+				error = target.FileName() + " has no record of the NPC " + HexId(formId);
+			return false;
+		}
+	}
+	else {
+		if (!RemapToTarget(copy, target, error))
+			return false;
+		record = copy.record;
+		record.formId = formId;
+	}
+	SetSubrecord(record, field, U32Bytes(value), kNpcOrder);
+	return target.SetRecord(record, error);
 }
 
 // The ARMA of a skin for a body slot, as the engine picks it: the first for the race, else the first at all.
@@ -302,6 +332,48 @@ std::string LeveledListData::GlobalPluginPath(uint16_t globalIdx) const {
 	return di < dynamicMasters.size() ? dynamicMasters[di] : std::string();
 }
 
+bool LeveledListData::OpenOutputPlugin(esp::PluginEditor& target, bool& create, std::string& error) {
+	const std::string targetPath = OutputPluginPath();
+	if (targetPath.empty()) {
+		error = "no output mod is set (File > Output Mod)";
+		return false;
+	}
+	const std::string extension = Lower(std::filesystem::path(outputPluginName).extension().string());
+	if (extension != ".esp" && extension != ".esl") {
+		error = outputPluginName + ": the output plugin needs the extension .esp or .esl";
+		return false;
+	}
+	std::error_code ec;
+	create = !std::filesystem::exists(std::filesystem::path(targetPath), ec);
+	if (create) {
+		std::filesystem::create_directories(std::filesystem::path(outputModPath), ec);
+		if (ec) {
+			error = "can't create the output mod folder " + outputModPath + ": " + ec.message();
+			return false;
+		}
+		target.Create(outputPluginName, outputLight);
+		return true;
+	}
+	if (!target.Load(targetPath, error))
+		return false;
+	if (target.IsLocalized()) {
+		error = outputPluginName + " is localized (its texts are in strings files); the editor doesn't write localized plugins";
+		return false;
+	}
+	return true;
+}
+
+uint16_t LeveledListData::OutputPluginSlot() {
+	uint16_t slot = 0;
+	if (FindLoadedPlugin(outputPluginName, slot))
+		return slot;
+	// A new output plugin goes on top of the load order.
+	slot = static_cast<uint16_t>(espMasters.size() + 1 + dynamicMasters.size());
+	dynamicMasters.push_back(OutputPluginPath());
+	pluginIndexByName[Lower(outputPluginName)] = slot;
+	return slot;
+}
+
 bool LeveledListData::PlanNpcSkin(const NpcKey& npc, SkinPlan& plan, std::string& error) {
 	plan = SkinPlan();
 	plan.npc = FindNpc(npc);
@@ -352,100 +424,48 @@ NpcSkinEditInfo LeveledListData::GetNpcSkinEditInfo(const NpcKey& npc) {
 	for (int part = 0; part < 3; ++part)
 		info.hasPart[part] = plan.armas[part] != 0;
 
-	// The masters the copied records need: the skin's records, and the NPC's record for plugins that don't have it.
+	info.faceGenNif = FindFaceGenNif(*plan.npc);
+
+	// The records the override copies must be readable.
 	SourceReader sources;
-	PluginNames skinMasters;
-	PluginNames npcMasters;
+	PluginNames masters;
 	SourceRecord source;
 	std::string error;
 	bool ok = sources.Read(GlobalPluginPath(plan.armoRecord.sourcePlugin), "ARMO", LookupGlobalPluginName(FormIdPlugin(plan.armo)), FormIdLocal(plan.armo), source, error) &&
-			  CollectPlugins(source, skinMasters, error);
+			  CollectPlugins(source, masters, error);
 	for (int part = 0; ok && part < 3; ++part) {
 		if (plan.armas[part] == 0)
 			continue;
 		const CachedARMA& arma = armaCache.at(plan.armas[part]);
 		ok = sources.Read(GlobalPluginPath(arma.sourcePlugin), "ARMA", LookupGlobalPluginName(FormIdPlugin(plan.armas[part])), FormIdLocal(plan.armas[part]), source, error) &&
-			 CollectPlugins(source, skinMasters, error);
+			 CollectPlugins(source, masters, error);
 	}
-	ok = ok && sources.Read(plan.winner.sourcePlugin, "NPC_", plan.npc->plugin, npc.second, source, error) && CollectPlugins(source, npcMasters, error);
+	ok = ok && sources.Read(plan.winner.sourcePlugin, "NPC_", plan.npc->plugin, npc.second, source, error) && CollectPlugins(source, masters, error);
 	if (!ok) {
 		info.error = "the NPC's records can't be copied: " + error;
 		wxLogError("Body textures: %s", info.error);
 		return info;
 	}
-	npcMasters.emplace(Lower(plan.npc->plugin), plan.npc->plugin);
 
-	// A plugin can take the override if it holds the NPC's winning record or
-	// loads after it, isn't official, a master file or localized, and has the
-	// masters the records need or can get them.
-	auto consider = [&](const std::string& name, const std::string& path, bool official, bool holdsNpc) {
-		if (official) {
-			info.excluded.push_back(name + ": base game or Creation Club plugin");
-			return;
-		}
-		if (Lower(std::filesystem::path(name).extension().string()) == ".esm") {
-			info.excluded.push_back(name + ": master file");
-			return;
-		}
-		OverrideTarget target;
-		target.name = name;
-		target.path = path;
-		target.holdsNpc = holdsNpc;
-		uint32_t flags = 0;
-		std::vector<std::string> masters;
-		std::set<std::string> labels;
-		if (target.path.empty() || !ReadPluginOutline(target.path, flags, masters, labels)) {
-			info.excluded.push_back(name + ": can't be read");
-			wxLogError("Body textures: can't read %s", name);
-			return;
-		}
-		if ((flags & 0x80) != 0) {
-			info.excluded.push_back(name + ": localized (its texts are in strings files)");
-			return;
-		}
-		PluginNames needed = skinMasters;
-		if (!holdsNpc)
-			needed.insert(npcMasters.begin(), npcMasters.end());
-		needed.erase(Lower(name));
-		for (auto& master : masters)
-			needed.erase(Lower(master));
-		for (auto& [lower, masterName] : needed)
-			target.missingMasters.push_back(masterName);
-		std::sort(target.missingMasters.begin(), target.missingMasters.end(), [&](const std::string& a, const std::string& b) { return PluginRank(a) < PluginRank(b); });
-		if (!target.missingMasters.empty()) {
-			std::string unknown;
-			for (auto& label : labels) {
-				if (!esp::KnowsFormIds(label))
-					unknown += (unknown.empty() ? "" : ", ") + label;
-			}
-			if (!unknown.empty()) {
-				std::string missing;
-				for (auto& masterName : target.missingMasters)
-					missing += (missing.empty() ? "" : ", ") + masterName;
-				info.excluded.push_back(name + ": lacks the masters " + missing + ", which can't be added to a plugin with " + unknown + " records");
-				return;
-			}
-		}
-		info.targets.push_back(std::move(target));
-	};
-
-	const size_t winnerRank = PluginRank(plan.winnerName);
-	const auto& loadOrder = GetEngineLoadOrder();
-	for (size_t rank = winnerRank; rank < loadOrder.size(); ++rank)
-		consider(loadOrder[rank].name, PluginPath(loadOrder[rank].name), loadOrder[rank].official, rank == winnerRank);
-	// A plugin created for an earlier change of the NPC, not in the load order yet.
-	if (winnerRank >= loadOrder.size() && createdPlugins.count(Lower(plan.winnerName)))
-		consider(plan.winnerName, plan.winner.sourcePlugin, false, true);
-	wxLogMessage("Body textures: NPC %s wears %s; winning record in %s; %zu plugins can take the override, %zu can't",
+	// The output plugin has to hold the NPC's winning record or load after it, so its override wins.
+	if (OutputPluginPath().empty())
+		info.outputError = "no output mod is set (File > Output Mod)";
+	else {
+		info.outputHoldsNpc = Lower(outputPluginName) == Lower(plan.winnerName);
+		if (!info.outputHoldsNpc && PluginRank(outputPluginName) < PluginRank(plan.winnerName))
+			info.outputError = outputPluginName + " loads before " + plan.winnerName + ", which has the NPC's winning record; it has to load after it";
+	}
+	wxLogMessage("Body textures: NPC %s wears %s; winning record in %s; FaceGen NIF '%s'%s%s",
 				 NpcKeyText(npc),
 				 info.skinText,
 				 info.winnerPlugin,
-				 info.targets.size(),
-				 info.excluded.size());
+				 info.faceGenNif,
+				 info.outputError.empty() ? "" : "; ",
+				 info.outputError);
 	return info;
 }
 
-bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change, const std::string& targetPath, bool create, bool light, const std::string& backupDir, std::string& error) {
+bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change, const std::string& backupDir, std::string& error) {
 	auto fail = [&](const std::string& message) {
 		error = message;
 		wxLogError("Body textures: %s", message);
@@ -464,32 +484,19 @@ bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change
 			return fail(std::string("the ") + kPartNames[part] + " needs a diffuse texture");
 	}
 
-	// The plugin the override goes into.
-	const std::string targetName = FileNameOf(targetPath);
+	// The output plugin takes the override; it is created on the first save.
+	NpcSkinEditInfo info = GetNpcSkinEditInfo(npc);
+	if (!info.error.empty())
+		return fail(info.error);
+	if (!info.outputError.empty())
+		return fail(info.outputError);
+	const std::string targetPath = OutputPluginPath();
+	const std::string targetName = outputPluginName;
+	const bool holdsNpc = info.outputHoldsNpc;
 	esp::PluginEditor target;
-	bool holdsNpc = false;
-	if (create) {
-		const std::string extension = Lower(std::filesystem::path(targetName).extension().string());
-		if (extension != ".esp" && extension != ".esl")
-			return fail(targetName + ": a new plugin needs the extension .esp or .esl");
-		std::error_code ec;
-		uint16_t loadedIdx = 0;
-		if (std::filesystem::exists(std::filesystem::path(targetPath), ec) || FindLoadedPlugin(targetName, loadedIdx))
-			return fail(targetName + " exists already");
-		target.Create(targetName, light);
-	}
-	else {
-		NpcSkinEditInfo info = GetNpcSkinEditInfo(npc);
-		auto it = std::find_if(info.targets.begin(), info.targets.end(), [&](const OverrideTarget& t) { return Lower(t.name) == Lower(targetName); });
-		if (it == info.targets.end()) {
-			auto reason = std::find_if(info.excluded.begin(), info.excluded.end(), [&](const std::string& e) { return Lower(e).rfind(Lower(targetName) + ":", 0) == 0; });
-			return fail(reason != info.excluded.end() ? *reason : targetName + " doesn't load after " + plan.winnerName + ", the plugin with the NPC's winning record");
-		}
-		holdsNpc = it->holdsNpc;
-		std::string loadError;
-		if (!target.Load(targetPath, loadError))
-			return fail(loadError);
-	}
+	bool create = false;
+	if (!OpenOutputPlugin(target, create, error))
+		return fail(error);
 	uint16_t targetSlot = 0;
 	const bool targetLoaded = !create && FindLoadedPlugin(targetName, targetSlot);
 
@@ -570,14 +577,8 @@ bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change
 		}
 	};
 	SourceRecord npcSource;
-	if (!holdsNpc) {
-		if (!sources.Read(plan.winner.sourcePlugin, "NPC_", plan.npc->plugin, npc.second, npcSource, error))
-			return fail(error);
-		clear(npcSource.record, "WNAM");
-		if (!CollectPlugins(npcSource, needed, error))
-			return fail(error);
-		needed.emplace(Lower(plan.npc->plugin), plan.npc->plugin);
-	}
+	if (!holdsNpc && !ReadNpcCopy(sources, plan.winner.sourcePlugin, plan.npc->plugin, npc.second, "WNAM", npcSource, needed, error))
+		return fail(error);
 	SourceRecord armoSource;
 	std::vector<size_t> replacedModl; // MODL subrecords of the copied ARMO that get new ARMAs, with their ArmaPlan
 	std::vector<size_t> replacedModlPlan;
@@ -753,21 +754,8 @@ bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change
 		return fail(error);
 
 	// The NPC
-	esp::Record npcRecord;
-	const int npcFileIndex = target.FileIndex(plan.npc->plugin);
-	const uint32_t npcFormId = (static_cast<uint32_t>(npcFileIndex) << 24) | npc.second;
-	if (holdsNpc) {
-		if (npcFileIndex < 0 || !getTargetRecord("NPC_", npcFormId, npcRecord))
-			return fail(error.empty() ? targetName + " has no record of the NPC" : error);
-	}
-	else {
-		if (!RemapToTarget(npcSource, target, error))
-			return fail(error);
-		npcRecord = npcSource.record;
-		npcRecord.formId = npcFormId;
-	}
-	SetSubrecord(npcRecord, "WNAM", U32Bytes(armo.formId), kNpcOrder);
-	if (!target.SetRecord(npcRecord, error))
+	uint32_t npcFormId = 0;
+	if (!WriteNpcOverride(target, holdsNpc, npcSource, plan.npc->plugin, npc.second, "WNAM", armo.formId, npcFormId, error))
 		return fail(error);
 
 	if (!create && !BackupFile(targetPath, backupDir, error))
@@ -783,13 +771,7 @@ bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change
 				 holdsNpc ? "NPC record changed" : "NPC record copied");
 
 	// The caches show the saved records; a new plugin goes on top of the load order.
-	if (!targetLoaded) {
-		targetSlot = static_cast<uint16_t>(espMasters.size() + 1 + dynamicMasters.size());
-		dynamicMasters.push_back(targetPath);
-		pluginIndexByName[Lower(targetName)] = targetSlot;
-	}
-	if (create)
-		createdPlugins.insert(Lower(targetName));
+	targetSlot = OutputPluginSlot();
 	auto cacheKey = [&](uint32_t formId) { return EncodeFormId(targetSlot, formId); };
 	auto editorIdOf = [&](uint32_t formId, const std::string& old) {
 		auto it = newEditorIds.find(formId);
@@ -831,63 +813,387 @@ bool LeveledListData::SaveNpcSkin(const NpcKey& npc, const NpcSkinChange& change
 	return true;
 }
 
-bool LeveledListData::ActivatePlugin(const std::string& pluginName, const std::string& backupDir, std::string& error) {
+std::string LeveledListData::RecordChoiceLabel(FormId formId) const {
+	const std::string plugin = LookupGlobalPluginName(FormIdPlugin(formId));
+	if (plugin.empty())
+		return {};
+	if (auto lvli = lvliCache.find(formId); lvli != lvliCache.end())
+		return lvli->second.editorId + " [" + plugin + "]";
+	if (auto otft = otftCache.find(formId); otft != otftCache.end())
+		return otft->second.editorId + " [" + plugin + "]";
+	if (auto armo = armoCache.find(formId); armo != armoCache.end()) {
+		const CachedArmo& record = armo->second;
+		return (record.fullName.empty() ? record.editorId : record.fullName + " (" + record.editorId + ")") + " [" + plugin + "]";
+	}
+	return {};
+}
+
+namespace {
+void SortChoices(std::vector<LeveledListData::RecordChoice>& choices) {
+	std::sort(choices.begin(), choices.end(), [](const LeveledListData::RecordChoice& a, const LeveledListData::RecordChoice& b) { return Lower(a.label) < Lower(b.label); });
+}
+} // namespace
+
+std::vector<LeveledListData::RecordChoice> LeveledListData::GetOutfitChoices() const {
+	std::vector<RecordChoice> choices;
+	auto add = [&](FormId formId, const char* type) {
+		std::string label = RecordChoiceLabel(formId);
+		if (!label.empty())
+			choices.push_back({formId, type, std::move(label)});
+	};
+	for (auto& [formId, lvli] : lvliCache)
+		add(formId, "LVLI");
+	for (auto& [formId, otft] : otftCache)
+		add(formId, "OTFT");
+	SortChoices(choices);
+	return choices;
+}
+
+namespace {
+constexpr uint32_t kHairSlots = (1u << 1) | (1u << 11); // biped slots 31 and 41
+
+bool OnHairSlotsOnly(const CachedArmo& armo) {
+	return armo.bodySlotFlags != 0 && (armo.bodySlotFlags & ~kHairSlots) == 0;
+}
+} // namespace
+
+std::vector<FormId> LeveledListData::HairSlotListArmors(FormId lvli) const {
+	std::vector<FormId> armors;
+	std::set<FormId> visited;
+	bool valid = true;
+	std::function<void(FormId)> walk = [&](FormId list) {
+		auto entry = lvliCache.find(list);
+		if (entry == lvliCache.end() || !visited.insert(list).second) {
+			valid = valid && entry != lvliCache.end();
+			return;
+		}
+		for (auto& [ref, level] : entry->second.entries) {
+			if (!valid)
+				return;
+			if (auto armo = armoCache.find(ref); armo != armoCache.end()) {
+				if (!OnHairSlotsOnly(armo->second))
+					valid = false;
+				else if (std::find(armors.begin(), armors.end(), ref) == armors.end())
+					armors.push_back(ref);
+			}
+			else if (lvliCache.count(ref))
+				walk(ref);
+			else
+				valid = false;
+		}
+	};
+	walk(lvli);
+	if (!valid)
+		armors.clear();
+	return armors;
+}
+
+std::vector<LeveledListData::RecordChoice> LeveledListData::GetWigChoices() const {
+	std::vector<RecordChoice> choices;
+	for (auto& [formId, lvli] : lvliCache) {
+		std::vector<FormId> members = HairSlotListArmors(formId);
+		std::string label = RecordChoiceLabel(formId);
+		if (!members.empty() && !label.empty())
+			choices.push_back({formId, "LVLI", std::move(label), std::move(members)});
+	}
+	for (auto& [formId, armo] : armoCache) {
+		std::string label = RecordChoiceLabel(formId);
+		if (OnHairSlotsOnly(armo) && !label.empty())
+			choices.push_back({formId, "ARMO", std::move(label), {}});
+	}
+	SortChoices(choices);
+	return choices;
+}
+
+std::vector<FormId> LeveledListData::OutfitItems(FormId clothing) const {
+	if (auto outfit = otftCache.find(clothing); outfit != otftCache.end())
+		return outfit->second.items;
+	return clothing != 0 ? std::vector<FormId>{clothing} : std::vector<FormId>{};
+}
+
+OutfitEntry LeveledListData::BuildOutfitFromItems(const std::vector<FormId>& items, const std::string& name) const {
+	CachedOTFT otft;
+	otft.items = items;
+	otft.editorId = name;
+	otft.sourcePlugin = outputPluginName;
+	int groupCounter = 200000;
+	OutfitEntry entry = BuildOutfit(otft, 0, groupCounter);
+	entry.name = name;
+	return entry;
+}
+
+OutfitEntry LeveledListData::BuildOutfitPreview(FormId clothing, FormId wig) const {
+	std::vector<FormId> items = OutfitItems(clothing);
+	if (wig != 0)
+		items.push_back(wig);
+	return BuildOutfitFromItems(items, RecordChoiceLabel(clothing) + (wig != 0 ? (clothing != 0 ? " + " : "") + RecordChoiceLabel(wig) : std::string()));
+}
+
+bool LeveledListData::SaveNpcOutfit(const std::vector<NpcKey>& keys, FormId clothing, const std::vector<FormId>& wigItems, const std::set<FormId>& dropItems, const std::string& backupDir, OutfitSaveResult& result, std::string& error) {
+	result = OutfitSaveResult();
 	auto fail = [&](const std::string& message) {
 		error = message;
-		wxLogError("Activate plugin: %s", message);
+		wxLogError("Outfit: %s", message);
 		return false;
 	};
-	const std::string path = FindSkyrimPluginsTxt(baseDataPath);
-	if (path.empty())
-		return fail("Plugins.txt not found");
-	std::ifstream in(std::filesystem::path(path), std::ios::binary);
-	if (!in)
-		return fail("can't read " + path);
-	const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-	in.close();
-	const std::string newline = content.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-
-	std::vector<std::string> lines;
-	bool listed = false;
-	size_t begin = 0;
-	while (begin < content.size()) {
-		size_t end = content.find('\n', begin);
-		std::string line = content.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		const std::string name = !line.empty() && line.front() == '*' ? line.substr(1) : line;
-		if (!line.empty() && line.front() != '#' && Lower(name) == Lower(pluginName)) {
-			if (line.front() == '*')
-				return true;
-			line = "*" + pluginName;
-			listed = true;
-		}
-		lines.push_back(std::move(line));
-		begin = end == std::string::npos ? content.size() : end + 1;
+	const bool clothingIsOutfit = otftCache.count(clothing) != 0;
+	if (clothing != 0 && !clothingIsOutfit && lvliCache.count(clothing) == 0)
+		return fail("the clothing " + RecordKeyText(clothing) + " is neither a loaded leveled list nor an outfit");
+	for (FormId wig : wigItems) {
+		if (lvliCache.count(wig) == 0 && armoCache.count(wig) == 0)
+			return fail("the wig " + RecordKeyText(wig) + " is neither a loaded leveled list nor an armor");
 	}
-	if (!listed)
-		lines.push_back("*" + pluginName);
+	if (keys.empty())
+		return fail("no NPC was given");
 
-	if (!BackupFile(path, backupDir, error))
+	// The outfit's items; an outfit that keeps its items and gets no wig is used as it is
+	const std::vector<FormId> clothingItems = OutfitItems(clothing);
+	std::vector<FormId> items;
+	for (FormId item : clothingItems) {
+		if (!dropItems.count(item))
+			items.push_back(item);
+	}
+	const bool useOutfit = clothingIsOutfit && wigItems.empty() && items.size() == clothingItems.size();
+	items.insert(items.end(), wigItems.begin(), wigItems.end());
+	if (items.empty())
+		return fail("the outfit would have no items");
+	for (FormId item : useOutfit ? std::vector<FormId>{clothing} : items) {
+		if (LookupGlobalPluginName(FormIdPlugin(item)).empty())
+			return fail("the outfit refers to " + RecordKeyText(item) + ", a record of a plugin that isn't loaded");
+	}
+
+	// The NPCs that can take it: the output plugin has to hold their winning record or load after it
+	esp::PluginEditor target;
+	bool create = false;
+	if (!OpenOutputPlugin(target, create, error))
 		return fail(error);
-	const std::filesystem::path temp = std::filesystem::path(path).concat(".tmp");
-	{
-		std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-		for (auto& line : lines)
-			out << line << newline;
-		if (!out.flush())
-			return fail("can't write " + temp.string());
+	const std::string targetPath = OutputPluginPath();
+	const size_t outputRank = PluginRank(outputPluginName);
+	struct NpcTarget {
+		NpcKey key;
+		const NPCEntry* npc = nullptr;
+		bool holdsNpc = false;
+		SourceRecord copy;
+	};
+	std::vector<NpcTarget> targets;
+	SourceReader sources;
+	PluginNames needed;
+	for (const NpcKey& key : keys) {
+		const NPCEntry* npc = FindNpc(key);
+		auto winner = npcSkinOverrides.find(key);
+		const std::string name = npc ? npc->displayName : NpcKeyText(key);
+		if (!npc || winner == npcSkinOverrides.end()) {
+			result.skipped.push_back(name + ": isn't loaded");
+			continue;
+		}
+		if (winner->second.inventoryFromTemplate) {
+			result.skipped.push_back(name + ": takes its inventory and outfit from its template");
+			continue;
+		}
+		const std::string winnerName = FileNameOf(winner->second.sourcePlugin);
+		NpcTarget npcTarget;
+		npcTarget.key = key;
+		npcTarget.npc = npc;
+		npcTarget.holdsNpc = Lower(winnerName) == Lower(outputPluginName);
+		if (!npcTarget.holdsNpc && outputRank < PluginRank(winnerName)) {
+			result.skipped.push_back(name + ": " + outputPluginName + " loads before " + winnerName + ", which has the NPC's winning record");
+			continue;
+		}
+		std::string readError;
+		if (!npcTarget.holdsNpc && !ReadNpcCopy(sources, winner->second.sourcePlugin, npc->plugin, key.second, "DOFT", npcTarget.copy, needed, readError)) {
+			result.skipped.push_back(name + ": " + readError);
+			continue;
+		}
+		targets.push_back(std::move(npcTarget));
 	}
-	std::error_code ec;
-	std::filesystem::rename(temp, std::filesystem::path(path), ec);
-	if (ec)
-		return fail("can't replace " + path + ": " + ec.message());
+	for (auto& reason : result.skipped)
+		wxLogWarning("Outfit: skipped %s", reason);
+	if (targets.empty())
+		return fail("none of the NPCs can take the outfit" + (result.skipped.empty() ? std::string() : " (" + result.skipped.front() + ")"));
 
-	// The engine load order is built again with the plugin.
-	engineLoadOrder.clear();
-	enginePluginByName.clear();
-	engineLoadOrderBuilt = false;
-	wxLogMessage("Activate plugin: %s is active in %s", pluginName, path);
+	for (FormId item : useOutfit ? std::vector<FormId>{clothing} : items) {
+		const std::string plugin = LookupGlobalPluginName(FormIdPlugin(item));
+		needed.emplace(Lower(plugin), plugin);
+	}
+	needed.erase(Lower(outputPluginName));
+	std::vector<std::string> newMasters;
+	for (auto& [lower, name] : needed)
+		newMasters.push_back(name);
+	std::sort(newMasters.begin(), newMasters.end(), [&](const std::string& a, const std::string& b) { return PluginRank(a) < PluginRank(b); });
+	if (!target.AddMasters(newMasters, error))
+		return fail(error);
+	auto targetFormId = [&](FormId formId) -> uint32_t {
+		const int index = target.FileIndex(LookupGlobalPluginName(FormIdPlugin(formId)));
+		return index < 0 ? 0 : (static_cast<uint32_t>(index) << 24) | FormIdLocal(formId);
+	};
+
+	// The outfit: the chosen one, an equal one of the output plugin, or a new one
+	uint16_t targetSlot = 0;
+	const bool targetLoaded = !create && FindLoadedPlugin(outputPluginName, targetSlot);
+	uint32_t outfitFormId = 0;
+	FormId outfitId = 0;
+	std::string outfitEditorId;
+	if (useOutfit) {
+		outfitFormId = targetFormId(clothing);
+		outfitId = clothing;
+	}
+	else {
+		for (auto& [formId, otft] : otftCache) {
+			if (targetLoaded && FormIdPlugin(formId) == targetSlot && otft.items == items) {
+				outfitFormId = targetFormId(formId);
+				outfitId = formId;
+				break;
+			}
+		}
+		if (outfitFormId == 0) {
+			std::unordered_set<std::string> editorIds;
+			for (auto& [formId, otft] : otftCache)
+				editorIds.insert(Lower(otft.editorId));
+			std::string base;
+			const std::string clothingName = clothing == 0 ? std::string("Wig") : clothingIsOutfit ? otftCache.at(clothing).editorId : lvliCache.at(clothing).editorId;
+			const std::string wanted = targets.size() == 1 ? targets.front().npc->editorId + "Outfit" : "Outfit" + clothingName;
+			for (char c : wanted) {
+				if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+					base += c;
+			}
+			outfitEditorId = base;
+			for (int n = 2; editorIds.count(Lower(outfitEditorId)); ++n)
+				outfitEditorId = base + std::to_string(n);
+			esp::Record otft;
+			otft.type = "OTFT";
+			otft.internalVersion = kFormVersion;
+			if ((otft.formId = target.NewFormId(error)) == 0)
+				return fail(error);
+			SetSubrecord(otft, "EDID", ZString(outfitEditorId), {"EDID", "INAM"});
+			std::vector<uint8_t> inam;
+			for (FormId item : items) {
+				const uint32_t value = targetFormId(item);
+				inam.insert(inam.end(), reinterpret_cast<const uint8_t*>(&value), reinterpret_cast<const uint8_t*>(&value) + 4);
+			}
+			SetSubrecord(otft, "INAM", inam, {"EDID", "INAM"});
+			if (!target.SetRecord(otft, error))
+				return fail(error);
+			outfitFormId = otft.formId;
+		}
+	}
+
+	// The NPCs' overrides
+	std::vector<uint32_t> npcFormIds;
+	for (auto& npcTarget : targets) {
+		uint32_t formId = 0;
+		if (!WriteNpcOverride(target, npcTarget.holdsNpc, npcTarget.copy, npcTarget.npc->plugin, npcTarget.key.second, "DOFT", outfitFormId, formId, error))
+			return fail(npcTarget.npc->displayName + ": " + error);
+		npcFormIds.push_back(formId);
+	}
+
+	if (!create && !BackupFile(targetPath, backupDir, error))
+		return fail(error);
+	if (!target.Save(targetPath, error))
+		return fail(error);
+	wxLogMessage("Outfit: %zu NPCs get the outfit %s [%s] (%s); %zu skipped",
+				 targets.size(),
+				 HexId(outfitFormId),
+				 outputPluginName,
+				 useOutfit ? "the chosen outfit" : outfitEditorId.empty() ? "an equal outfit of the output plugin" : "new outfit " + outfitEditorId,
+				 result.skipped.size());
+
+	// The caches show the saved records
+	targetSlot = OutputPluginSlot();
+	if (outfitId == 0) {
+		outfitId = EncodeFormId(targetSlot, outfitFormId);
+		CachedOTFT otft;
+		otft.editorId = outfitEditorId;
+		otft.items = items;
+		otft.sourcePlugin = outputPluginName;
+		otftCache[outfitId] = std::move(otft);
+	}
+	for (size_t i = 0; i < targets.size(); ++i) {
+		const NpcKey& key = targets[i].key;
+		npcSkinOverrides[key].sourcePlugin = targetPath;
+		npcOutfitCache.erase(key);
+		auto index = npcIndexByKey.find(key);
+		if (index == npcIndexByKey.end())
+			continue;
+		NPCEntry& entry = npcs[index->second];
+		entry.defaultOutfitFormId = outfitId;
+		entry.defaultOutfitFormIdRaw = outfitFormId;
+		entry.defaultOutfitSourcePlugin = outputPluginName;
+		if (std::none_of(entry.overrides.begin(), entry.overrides.end(), [&](const std::pair<std::string, uint32_t>& o) { return Lower(o.first) == Lower(outputPluginName); }))
+			entry.overrides.emplace_back(outputPluginName, npcFormIds[i]);
+	}
+	result.changed = targets.size();
+	return true;
+}
+
+bool LeveledListData::SaveNpcFaceGen(const NpcKey& npc, const std::map<std::string, std::string>& replacements, const std::string& backupDir, std::string& error) {
+	auto fail = [&](const std::string& message) {
+		error = message;
+		wxLogError("FaceGen: %s", message);
+		return false;
+	};
+	const NPCEntry* entry = FindNpc(npc);
+	if (!entry)
+		return fail("the NPC " + NpcKeyText(npc) + " isn't loaded");
+	if (outputModPath.empty())
+		return fail("no output mod is set (File > Output Mod)");
+	const std::string source = FindFaceGenNif(*entry);
+	if (source.empty())
+		return fail(entry->editorId + " has no FaceGen NIF");
+	std::vector<char> bytes;
+	if (!ReadGameFile(source, bytes))
+		return fail("can't read " + source);
+	nifly::NifFile nif;
+	std::istringstream stream(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+	if (nif.Load(stream) != 0)
+		return fail("can't load " + source);
+
+	// The textures of the head's skin: the shapes with the FaceTint shader
+	auto txstKey = [](std::string path) {
+		std::replace(path.begin(), path.end(), '/', '\\');
+		while (!path.empty() && path.front() == '\\')
+			path.erase(path.begin());
+		path = Lower(path);
+		if (path.rfind("textures\\", 0) == 0)
+			path.erase(0, 9);
+		return path;
+	};
+	int replaced = 0;
+	for (nifly::NiShape* shape : nif.GetShapes()) {
+		nifly::NiShader* shader = nif.GetShader(shape);
+		if (!shader || shader->bslspShaderType != nifly::BSLSP_FACE)
+			continue;
+		for (uint32_t slot = 0; slot < 10; ++slot) {
+			std::string path;
+			nif.GetTextureSlot(shape, path, slot);
+			if (path.empty())
+				continue;
+			auto replacement = replacements.find(txstKey(path));
+			if (replacement == replacements.end())
+				continue;
+			// The new path keeps the way the NIF writes paths (with or without the textures folder).
+			std::string lower = Lower(path);
+			std::replace(lower.begin(), lower.end(), '/', '\\');
+			std::string value = lower.rfind("textures\\", 0) == 0 ? "textures\\" + replacement->second : replacement->second;
+			nif.SetTextureSlot(shape, value, slot);
+			++replaced;
+		}
+	}
+	if (replaced == 0)
+		return fail("the head of " + source + " has none of the textures to replace");
+
+	// The game reads the FaceGen NIF of the plugin that defines the NPC.
+	char id[16];
+	std::snprintf(id, sizeof(id), "%08X", npc.second);
+	const std::filesystem::path target = std::filesystem::path(outputModPath + "meshes/actors/character/FaceGenData/FaceGeom/" + entry->plugin + "/" + id + ".nif");
+	std::error_code ec;
+	std::filesystem::create_directories(target.parent_path(), ec);
+	if (ec)
+		return fail("can't create " + target.parent_path().string() + ": " + ec.message());
+	if (std::filesystem::exists(target, ec) && !BackupFile(target.string(), backupDir, error))
+		return fail(error);
+	if (nif.Save(target) != 0)
+		return fail("can't write " + target.string());
+	wxLogMessage("FaceGen: wrote %s from %s with %d textures replaced", target.string(), source, replaced);
 	return true;
 }
 
