@@ -103,6 +103,7 @@ set(BSsources
 	src/components/GameSky.cpp
 	src/components/LeveledListData.cpp
 	src/components/LeveledListEdit.cpp
+	src/components/PlacementPlan.cpp
 	src/files/HkxFile.cpp
 	src/program/BodySlideApp.cpp
 	src/program/NormalsGenDialog.cpp
@@ -123,6 +124,7 @@ set(LLsources
 	src/components/GameSky.cpp
 	src/components/LeveledListData.cpp
 	src/components/LeveledListEdit.cpp
+	src/components/PlacementPlan.cpp
 	src/program/LeveledListApp.cpp
 	src/program/LeveledListPreviewer.cpp
 	src/program/NpcSkinDialog.cpp
@@ -133,6 +135,16 @@ set(LLsources
 add_executable(OutfitStudio ${OSsources})
 add_executable(BodySlide ${BSsources})
 add_executable(LeveledListViewer ${LLsources})
+
+# Unit tests of the Leveled List Viewer's wx-free parts (CMake only, not the
+# .vcxproj files): cmake --build Release --target LeveledListViewerTests,
+# then ctest --test-dir Release.
+enable_testing()
+add_executable(LeveledListViewerTests
+	tests/PlacementPlanTests.cpp
+	src/components/PlacementPlan.cpp
+	)
+add_test(NAME LeveledListViewerTests COMMAND LeveledListViewerTests)
 
 target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
 
