@@ -104,6 +104,7 @@ set(BSsources
 	src/components/LeveledListData.cpp
 	src/components/LeveledListEdit.cpp
 	src/components/PlacementPlan.cpp
+	src/components/PlanOutfit.cpp
 	src/files/HkxFile.cpp
 	src/program/BodySlideApp.cpp
 	src/program/NormalsGenDialog.cpp
@@ -125,6 +126,7 @@ set(LLsources
 	src/components/LeveledListData.cpp
 	src/components/LeveledListEdit.cpp
 	src/components/PlacementPlan.cpp
+	src/components/PlanOutfit.cpp
 	src/program/LeveledListApp.cpp
 	src/program/LeveledListPreviewer.cpp
 	src/program/NpcSkinDialog.cpp
@@ -142,7 +144,9 @@ add_executable(LeveledListViewer ${LLsources})
 enable_testing()
 add_executable(LeveledListViewerTests
 	tests/PlacementPlanTests.cpp
+	tests/PlanOutfitTests.cpp
 	src/components/PlacementPlan.cpp
+	src/components/PlanOutfit.cpp
 	)
 add_test(NAME LeveledListViewerTests COMMAND LeveledListViewerTests)
 
