@@ -60,4 +60,4 @@ The five default label names: `needs-triage`, `needs-info`, `ready-for-agent`, `
 
 ### Domain docs
 
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created when first needed. See `docs/agents/domain.md`.
+Single-context. The glossary is shared: `GLOSSARY.md` in the `orgi/modular-leveled-lists` repo. ADRs go in `docs/adr/`, created when first needed. See `docs/agents/domain.md`.

@@ -4,7 +4,7 @@ How the engineering skills should consume this repo's domain documentation when 
 
 ## Before exploring, read these
 
-- **`GLOSSARY.md`** at the repo root.
+- **`GLOSSARY.md`** in the `orgi/modular-leveled-lists` repository: the domain glossary shared by that repo, this one and the ESP module. This repo has no glossary of its own.
 - **`docs/adr/`**: read ADRs that touch the area you're about to work in.
 - **The module specs in `docs/*.md`** (`docs/modularizer.md`, `docs/leveled-list-viewer.md`) are domain docs too: read the matching one before working in that module.
 
@@ -14,9 +14,8 @@ If `GLOSSARY.md` or `docs/adr/` don't exist, **proceed silently**. Don't flag th
 
 This is a single-context repo:
 
-```
+```text
 /
-├── GLOSSARY.md
 ├── docs/
 │   ├── adr/
 │   │   ├── 0001-<decision>.md
