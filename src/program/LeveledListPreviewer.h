@@ -11,6 +11,7 @@
 #include "../components/ActorAnimation.h"
 #include "../components/GameSky.h"
 #include "../components/LeveledListData.h"
+#include "../components/PlacementPlan.h"
 #include "../components/SliderPresets.h"
 #include "../files/TriFile.h"
 #include "../render/GLSurface.h"
@@ -138,6 +139,16 @@ class LeveledListPreviewer : public wxFrame {
 	// plugin; the selected outfit expands into a variant gate tree mirroring
 	// the leveled-list hierarchy of that outfit.
 	wxTreeCtrl* outfitList = nullptr;
+	wxSizer* outfitsHeader_ = nullptr; // the browser's search and level filter
+	// The Placement Plan in the Outfits box: plugins → their Outfits (a
+	// selected Outfit expands into its variants), and the facts of the
+	// selected node.
+	wxPanel* planPanel_ = nullptr;
+	wxSearchCtrl* planSearch_ = nullptr;
+	wxCheckBox* planVanillaCheck_ = nullptr; // shows what the selected Outfit replaces
+	wxSplitterWindow* planSplitter_ = nullptr; // planTree_ | planFacts_
+	wxTreeCtrl* planTree_ = nullptr;
+	wxTextCtrl* planFacts_ = nullptr;
 	// NPCs box, sorted by displayName.
 	wxTreeCtrl* npcList = nullptr;
 	wxSearchCtrl* npcSearchCtrl = nullptr;
@@ -194,6 +205,15 @@ class LeveledListPreviewer : public wxFrame {
 	std::map<std::string, std::string> headPreview_;
 	// The outfit the Outfits box selects; null: the NPC's default outfit.
 	const lldata::OutfitEntry* selectedOutfit_ = nullptr;
+	// MoLLi's Placement Plan, read from the folder in LLPreviewer/PlacementsDir.
+	// While one is loaded it takes the outfit browser's place in the Outfits box.
+	placement::Plan plan_;
+	bool planShown_ = false;
+	// The plan Outfit shown last, built from the load order's records of its
+	// Parts; selectedOutfit_ and currentOutfit may point at it.
+	std::unique_ptr<lldata::OutfitEntry> planEntry_;
+	// [plugin][outfit] of plan_ → that Outfit's Parts the load order doesn't have (empty: none)
+	std::vector<std::vector<std::string>> planMissingParts_;
 	// While the lists are filled after loading, selecting in them only sets the selection.
 	bool restoringSelection_ = false;
 	// Body shape → its shader has Model_Space_Normals.
@@ -334,7 +354,23 @@ public:
 	void OnSearchChanged(wxCommandEvent& event);
 	void OnLevelChanged(wxSpinEvent& event);
 	void OnOutfitSelected(wxTreeEvent& event);
+	// What selecting ``id`` in the browser's or the plan's tree does.
+	void SelectInOutfitsTree(wxTreeCtrl* tree, wxTreeItemId id);
 	void OnTreeItemTooltip(wxTreeEvent& event);
+	// The Outfits box's tree: the plan's while one is loaded, else the browser's.
+	wxTreeCtrl* OutfitsTree() const;
+
+	// Placement Plan
+	void OnOpenPlan(wxCommandEvent& event);
+	void OnClosePlan(wxCommandEvent& event);
+	// Reads the plan in LLPreviewer/PlacementsDir (none: the browser is shown).
+	void LoadPlacementPlan();
+	void ShowPlanInOutfitsBox(bool show);
+	void RefreshPlanTree();
+	// Selects the plan Outfit chosen last (LLPreviewer/LastPlanOutfit), else "(Default outfit)".
+	void RestorePlanSelection();
+	// Drops planEntry_ and everything showing it.
+	void ReleasePlanEntry();
 
 	// NPC mode events
 	void OnNpcSearchChanged(wxCommandEvent& event);
@@ -570,6 +606,8 @@ private:
 		ID_OutputMod,
 		ID_NpcHumanoidOnly,
 		ID_NpcFemaleOnly,
+		ID_OpenPlan,
+		ID_ClosePlan,
 	};
 };
 

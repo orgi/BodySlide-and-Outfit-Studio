@@ -86,6 +86,12 @@
     <ClInclude Include="src\components\LeveledListData.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\PlacementPlan.h">
+      <Filter>Components</Filter>
+    </ClInclude>
+    <ClInclude Include="src\components\PlanOutfit.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\files\ESPEditor.h">
       <Filter>Files</Filter>
     </ClInclude>
@@ -233,6 +239,12 @@
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\LeveledListEdit.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PlacementPlan.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PlanOutfit.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\files\ESPEditor.cpp">

@@ -9,7 +9,9 @@ MoLLi's Placement Plan, as the Leveled List Viewer reads it.
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <fstream>
+#include <stdexcept>
 
 namespace placement {
 
@@ -93,10 +95,21 @@ SkippedPart ReadSkippedPart(const json& object) {
 			Text(object, "from_plugin")};
 }
 
+PluginStatus ReadStatus(const json& document) {
+	const std::string status = Text(document, "status");
+	if (status == "placed")
+		return PluginStatus::Placed;
+	if (status == "consolidated")
+		return PluginStatus::Consolidated;
+	if (status == "skipped")
+		return PluginStatus::Skipped;
+	throw std::runtime_error("status '" + status + "' unknown to this viewer");
+}
+
 PluginPlan ReadPluginPlan(const json& document) {
 	PluginPlan plan;
 	plan.plugin = Text(document, "plugin");
-	plan.status = Text(document, "status");
+	plan.status = ReadStatus(document);
 	plan.skipReason = Text(document, "skip_reason");
 	plan.consolidatedInto = Text(document, "consolidated_into");
 	for (const auto& outfit : document.at("outfits"))
@@ -114,6 +127,12 @@ std::string Lower(std::string text) {
 
 } // namespace
 
+std::string RecordText(const std::string& editorId, const std::string& plugin, uint32_t formId) {
+	char hex[8];
+	std::snprintf(hex, sizeof(hex), "%06X", static_cast<unsigned>(formId & 0x00FFFFFFu));
+	return editorId + " (" + hex + "~" + plugin + ")";
+}
+
 Plan LoadPlan(const std::filesystem::path& dir) {
 	Plan plan;
 	std::error_code error;
@@ -122,9 +141,13 @@ Plan LoadPlan(const std::filesystem::path& dir) {
 		return plan;
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(dir, error)) {
+	// Error codes throughout: a folder that can't be read is reported, not thrown.
+	std::filesystem::directory_iterator it(dir, error);
+	for (; !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
+		const std::filesystem::directory_entry& entry = *it;
 		const std::string name = entry.path().filename().string();
-		if (!entry.is_regular_file() || entry.path().extension() != ".json")
+		std::error_code fileError;
+		if (!entry.is_regular_file(fileError) || entry.path().extension() != ".json")
 			continue;
 		if (std::find(kReservedFiles.begin(), kReservedFiles.end(), name) != kReservedFiles.end())
 			continue;

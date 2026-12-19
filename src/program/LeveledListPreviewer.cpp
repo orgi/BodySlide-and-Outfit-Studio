@@ -4,6 +4,7 @@
 
 #include "LeveledListPreviewer.h"
 #include "../components/Anim.h"
+#include "../components/PlanOutfit.h"
 #include "BodySlideApp.h"
 #include "NpcSkinDialog.h"
 
@@ -84,11 +85,16 @@ static bool IsFirstVariantPath(const std::vector<std::pair<int, int>>& path) {
 //   kind == DefaultOutfit → the Outfits box's "(Default outfit)" node.
 //   kind == Wig*         → Wigs box entries; `formId` is the wig ARMO or the
 //                          wig list LVLI, `listFormId` a list wig's list.
+//   kind == Plan*        → Placement Plan entries: `planPlugin` indexes
+//                          plan_.plugins, `planOutfit` that plugin's outfits;
+//                          PlanErrors lists the plan files not read.
 class LLTreeItemData : public wxTreeItemData {
 public:
-	enum class Kind { Outfit, Npc, Group, Variant, Plugin, DefaultOutfit, WigDefault, WigNone, Wig, WigList, WigListWig };
+	enum class Kind { Outfit, Npc, Group, Variant, Plugin, DefaultOutfit, WigDefault, WigNone, Wig, WigList, WigListWig, PlanPlugin, PlanOutfit, PlanErrors };
 	Kind kind = Kind::Outfit;
 	int topIndex = -1;
+	int planPlugin = -1;
+	int planOutfit = -1;
 	int groupId = -1;
 	int variantIdx = -1;
 	bool unavailable = false;
@@ -96,6 +102,14 @@ public:
 	lldata::FormId formId = 0;
 	lldata::FormId listFormId = 0;
 };
+
+// The Outfits boxes' first node: the selected NPC's own outfit.
+static void AppendDefaultOutfitNode(wxTreeCtrl* tree, wxTreeItemId root) {
+	auto* d = new LLTreeItemData();
+	d->kind = LLTreeItemData::Kind::DefaultOutfit;
+	d->tooltip = "The selected NPC's default outfit (DOFT)";
+	tree->AppendItem(root, _("(Default outfit)"), -1, -1, d);
+}
 
 // ---------------------------------------------------------------------------
 // Event tables
@@ -107,6 +121,8 @@ wxBEGIN_EVENT_TABLE(LeveledListPreviewer, wxFrame)
 	EVT_MENU(LeveledListPreviewer::ID_LoadOrder, LeveledListPreviewer::OnLoadLoadOrder)
 	EVT_MENU(LeveledListPreviewer::ID_OutputMod, LeveledListPreviewer::OnOutputMod)
 	EVT_MENU(LeveledListPreviewer::ID_ReloadESP, LeveledListPreviewer::OnReloadESP)
+	EVT_MENU(LeveledListPreviewer::ID_OpenPlan, LeveledListPreviewer::OnOpenPlan)
+	EVT_MENU(LeveledListPreviewer::ID_ClosePlan, LeveledListPreviewer::OnClosePlan)
 	EVT_MENU(LeveledListPreviewer::ID_BodyTextures, LeveledListPreviewer::OnBodyTextures)
 	EVT_MENU(LeveledListPreviewer::ID_SaveOutfit, LeveledListPreviewer::OnSaveOutfit)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleUntextured, LeveledListPreviewer::OnToggleUntextured)
@@ -138,6 +154,9 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	fileMenu->Append(ID_LoadESP, _("&Open ESP...\tCtrl+O"), _("Show a generated leveled list ESP on top of the active load order"));
 	fileMenu->Append(ID_LoadOrder, _("&Load Order Only\tCtrl+L"), _("Show the active load order without an ESP on top"));
 	fileMenu->Append(ID_ReloadESP, _("&Reload\tCtrl+R"), _("Load the load order (and the ESP on top) again"));
+	fileMenu->AppendSeparator();
+	fileMenu->Append(ID_OpenPlan, _("Open &Placement Plan..."), _("Review MoLLi's Placement Plan (its placements folder) in the Outfits box instead of the outfit browser"));
+	fileMenu->Append(ID_ClosePlan, _("&Close Placement Plan"), _("Show the outfit browser in the Outfits box again"));
 	fileMenu->AppendSeparator();
 	fileMenu->Append(ID_OutputMod, _("Output &Mod..."), _("The folder (installed as a mod) and plugin everything the editor creates goes into"));
 	menuBar->Append(fileMenu, _("&File"));
@@ -348,6 +367,54 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	outfitList->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnOutfitSelected, this);
 	outfitList->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
 	outfitsSizer->Add(outfitList, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	outfitsHeader_ = outfitsHeader;
+
+	// The Placement Plan, shown instead of the browser while one is loaded
+	planPanel_ = new wxPanel(outfitsBox);
+	wxBoxSizer* planSizer = new wxBoxSizer(wxVERTICAL);
+	wxBoxSizer* planHeader = new wxBoxSizer(wxHORIZONTAL);
+	planHeader->Add(boxTitle(planPanel_, _("Placement Plan")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	planSearch_ = new wxSearchCtrl(planPanel_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+	planSearch_->SetDescriptiveText(_("Search plugins and outfits..."));
+	planSearch_->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, [this](wxCommandEvent&) { RefreshPlanTree(); });
+	planSearch_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { RefreshPlanTree(); });
+	planHeader->Add(planSearch_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+	planVanillaCheck_ = new wxCheckBox(planPanel_, wxID_ANY, _("Vanilla"));
+	planVanillaCheck_->SetToolTip(_("Show what the selected outfit takes the place of: the vanilla items of its Enchantment Sublist positions, else the vanilla entries of its leveled lists at its level"));
+	planVanillaCheck_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+		// The Outfit of the selected node (an Outfit, or one of its variants)
+		const wxTreeItemId root = planTree_->GetRootItem();
+		wxTreeItemId item = planTree_->GetSelection();
+		for (; item.IsOk() && item != root; item = planTree_->GetItemParent(item)) {
+			auto* d = dynamic_cast<LLTreeItemData*>(planTree_->GetItemData(item));
+			if (d && d->kind == LLTreeItemData::Kind::PlanOutfit)
+				break;
+		}
+		if (!item.IsOk() || item == root)
+			return;
+		// Selecting the selected item again sends no event.
+		if (planTree_->GetSelection() == item)
+			SelectInOutfitsTree(planTree_, item);
+		else
+			planTree_->SelectItem(item);
+	});
+	planHeader->Add(planVanillaCheck_, 0, wxALIGN_CENTER_VERTICAL);
+	planSizer->Add(planHeader, 0, wxEXPAND | wxALL, 5);
+	// The tree and the facts pane split the box; in a sizer the tree would take it all.
+	planSplitter_ = new wxSplitterWindow(planPanel_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_3D | wxSP_LIVE_UPDATE);
+	planSplitter_->SetMinimumPaneSize(40);
+	planSplitter_->SetSashGravity(1.0);
+	planTree_ = new wxTreeCtrl(planSplitter_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTR_HAS_BUTTONS | wxTR_HIDE_ROOT | wxTR_SINGLE | wxTR_FULL_ROW_HIGHLIGHT);
+	planTree_->AddRoot(wxT("plan-root"));
+	planTree_->Bind(wxEVT_TREE_SEL_CHANGED, &LeveledListPreviewer::OnOutfitSelected, this);
+	planTree_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &LeveledListPreviewer::OnTreeItemTooltip, this);
+	planFacts_ = new wxTextCtrl(planSplitter_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_MULTILINE | wxTE_READONLY);
+	// The facts pane's height, from the bottom
+	planSplitter_->SplitHorizontally(planTree_, planFacts_, -std::max(40, Config.GetIntValue("LLPreviewer/PlanFactsHeight", 180)));
+	planSizer->Add(planSplitter_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+	planPanel_->SetSizer(planSizer);
+	planPanel_->Hide();
+	outfitsSizer->Add(planPanel_, 1, wxEXPAND);
 	outfitsBox->SetSizer(outfitsSizer);
 
 	// --- Wigs box ---
@@ -653,6 +720,7 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 	// they are shown together once all three are known.
 	restoringSelection_ = true;
 	RefreshOutfitList();
+	LoadPlacementPlan();
 	RefreshNpcPluginChoice();
 	RefreshNpcList();
 	LoadRememberedNpcWig();
@@ -684,6 +752,8 @@ void LeveledListPreviewer::LoadESPFile(const std::string& filepath) {
 			outfitList->EnsureVisible(found);
 		}
 	}
+	if (planShown_)
+		RestorePlanSelection();
 	restoringSelection_ = false;
 	UpdateBodyTexturesButton();
 	if (selectedOutfit_ || !currentHeadNpc.first.empty())
@@ -769,12 +839,7 @@ void LeveledListPreviewer::RefreshOutfitList() {
 	uint16_t maxLv = static_cast<uint16_t>(levelMaxSpin->GetValue());
 
 	// The NPC's own outfit comes first.
-	{
-		auto* d = new LLTreeItemData();
-		d->kind = LLTreeItemData::Kind::DefaultOutfit;
-		d->tooltip = "The selected NPC's default outfit (DOFT)";
-		outfitList->AppendItem(root, _("(Default outfit)"), -1, -1, d);
-	}
+	AppendDefaultOutfitNode(outfitList, root);
 
 	// Apply search filter
 	auto searchResults = data.SearchByName(query);
@@ -835,6 +900,339 @@ void LeveledListPreviewer::RefreshOutfitList() {
 	}
 	for (auto& kv : byPlugin)
 		appendPluginGroup(kv.first, kv.second);
+}
+
+// ---------------------------------------------------------------------------
+// Placement Plan
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Names a plan Outfit across loads (LLPreviewer/LastPlanOutfit).
+std::string PlanOutfitKey(const placement::PluginPlan& plugin, const placement::Outfit& outfit) {
+	return plugin.plugin + "|" + (outfit.outfitRecord.empty() ? outfit.name : outfit.outfitRecord);
+}
+
+// The plugin and Outfit a plan tree node names; null when the node names none of the plan.
+const placement::PluginPlan* PlanPluginOf(const placement::Plan& plan, const LLTreeItemData& d) {
+	return d.planPlugin >= 0 && d.planPlugin < static_cast<int>(plan.plugins.size()) ? &plan.plugins[d.planPlugin] : nullptr;
+}
+
+const placement::Outfit* PlanOutfitOf(const placement::Plan& plan, const LLTreeItemData& d) {
+	const placement::PluginPlan* plugin = PlanPluginOf(plan, d);
+	return plugin && d.planOutfit >= 0 && d.planOutfit < static_cast<int>(plugin->outfits.size()) ? &plugin->outfits[d.planOutfit] : nullptr;
+}
+
+std::string JoinTexts(const std::vector<std::string>& texts) {
+	std::string joined;
+	for (const std::string& text : texts)
+		joined += (joined.empty() ? "" : ", ") + text;
+	return joined;
+}
+
+std::string PlanPluginFacts(const placement::PluginPlan& plugin) {
+	std::string facts = plugin.plugin + "\n";
+	switch (plugin.status) {
+		case placement::PluginStatus::Skipped: facts += "Skipped: " + plugin.skipReason + "\n"; break;
+		case placement::PluginStatus::Consolidated: facts += "Consolidated into " + plugin.consolidatedInto + "\n"; break;
+		case placement::PluginStatus::Placed: facts += std::to_string(plugin.outfits.size()) + " outfits\n"; break;
+	}
+	if (plugin.status != placement::PluginStatus::Skipped && !plugin.skipReason.empty())
+		facts += "Skipped in another shard: " + plugin.skipReason + "\n";
+	if (!plugin.skippedParts.empty()) {
+		facts += "\nParts in no outfit:\n";
+		for (const placement::SkippedPart& part : plugin.skippedParts) {
+			facts += "  " + placement::RecordText(part.editorId, part.plugin, part.formId);
+			if (!part.fromPlugin.empty())
+				facts += " from " + part.fromPlugin;
+			facts += ": " + part.reason + "\n";
+		}
+	}
+	return facts;
+}
+
+// Records of the load order as plan Parts.
+placement::Part PartOf(const lldata::LeveledListData::ArmoRecord& armo) {
+	placement::Part part;
+	part.editorId = armo.editorId;
+	part.plugin = armo.plugin;
+	part.formId = armo.localId;
+	part.slots = armo.bodySlots;
+	return part;
+}
+
+// Where the vanilla items a plan Outfit replaces are found: the loaded records.
+placement::VanillaRecords VanillaRecordsOf(const lldata::LeveledListData& data) {
+	placement::VanillaRecords vanilla;
+	vanilla.armo = [&data](const placement::RecordRef& ref) -> std::optional<placement::Part> {
+		std::optional<lldata::LeveledListData::ArmoRecord> armo = data.ArmoOfRecord(ref.plugin, ref.formId);
+		if (!armo)
+			return std::nullopt;
+		return PartOf(*armo);
+	};
+	vanilla.listArmors = [&data](const std::string& list) -> std::optional<std::vector<std::pair<int, placement::Part>>> {
+		auto armors = data.VanillaListArmors(list);
+		if (!armors)
+			return std::nullopt;
+		std::vector<std::pair<int, placement::Part>> parts;
+		for (const auto& [level, armo] : *armors)
+			parts.push_back({level, PartOf(armo)});
+		return parts;
+	};
+	return vanilla;
+}
+
+std::string PartText(const placement::Part& part) {
+	std::string text = placement::RecordText(part.editorId, part.plugin, part.formId);
+	if (!part.slots.empty())
+		text += ", " + placement::SlotsLabel(part.slots);
+	if (!part.fromPlugin.empty())
+		text += ", from " + part.fromPlugin;
+	if (!part.patchedAs.empty())
+		text += ", patched as " + part.patchedAs;
+	return text;
+}
+
+// The facts of a plan Outfit; ``replaced``: what it takes the place of is shown.
+std::string PlanOutfitFacts(const placement::PluginPlan& plugin, const placement::Outfit& outfit, const lldata::OutfitEntry& shown,
+							const placement::ReplacedOutfit* replaced) {
+	std::string facts = outfit.name + " (" + plugin.plugin + ")\n";
+	facts += outfit.outfitGroup;
+	if (!outfit.armorType.empty())
+		facts += ", " + outfit.armorType;
+	if (outfit.tier)
+		facts += ", tier " + std::to_string(*outfit.tier);
+	facts += ", level " + std::to_string(outfit.level) + "\n";
+	if (!outfit.clothingGroup.empty())
+		facts += "Clothing group: " + outfit.clothingGroup + "\n";
+	if (!outfit.school.empty())
+		facts += "School: " + outfit.school + "\n";
+	if (replaced) {
+		facts += "\nShown: the vanilla items it takes the place of\n";
+		for (const std::string& note : replaced->notes)
+			facts += "  " + note + "\n";
+		for (const placement::Part& part : replaced->outfit.parts)
+			facts += "  " + PartText(part) + "\n";
+		if (replaced->outfit.parts.empty())
+			facts += "  (none)\n";
+	}
+	if (!shown.loadDiagnostics.empty())
+		facts += "\n" + shown.loadDiagnostics + "\n";
+	if (!outfit.why.empty()) {
+		facts += "\nWhy:\n";
+		for (const std::string& reason : outfit.why)
+			facts += "  " + reason + "\n";
+	}
+	facts += "\nParts:\n";
+	for (const placement::Part& part : outfit.parts)
+		facts += "  " + PartText(part) + "\n";
+	if (!outfit.enchantmentSublists.empty()) {
+		facts += "\nEnchantment Sublists:\n";
+		for (const placement::SublistPosition& sublist : outfit.enchantmentSublists) {
+			facts += "  " + sublist.list + " #" + std::to_string(sublist.position);
+			if (sublist.level)
+				facts += ", level " + std::to_string(*sublist.level);
+			if (!sublist.school.empty())
+				facts += ", " + sublist.school;
+			if (sublist.vanillaItem)
+				facts += ", instead of " + placement::RecordText(sublist.vanillaItem->editorId, sublist.vanillaItem->plugin, sublist.vanillaItem->formId);
+			facts += "\n";
+		}
+	}
+	if (!outfit.leveledLists.empty())
+		facts += "\nLeveled lists: " + JoinTexts(outfit.leveledLists) + "\n";
+	if (!outfit.generatedLists.empty())
+		facts += "Generated lists: " + JoinTexts(outfit.generatedLists) + "\n";
+	facts += "Outfit record: " + outfit.outfitRecord + "\n";
+	return facts;
+}
+
+} // namespace
+
+wxTreeCtrl* LeveledListPreviewer::OutfitsTree() const {
+	return planShown_ ? planTree_ : outfitList;
+}
+
+void LeveledListPreviewer::OnOpenPlan(wxCommandEvent& WXUNUSED(event)) {
+	wxDirDialog dlg(this, _("Choose MoLLi's placements folder"), wxString::FromUTF8(Config["LLPreviewer/LastPlacementsDir"]), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+	if (dlg.ShowModal() != wxID_OK)
+		return;
+	const std::string dir(dlg.GetPath().ToUTF8());
+	Config.SetValue("LLPreviewer/PlacementsDir", dir);
+	Config.SetValue("LLPreviewer/LastPlacementsDir", dir);
+	LoadPlacementPlan();
+	restoringSelection_ = true;
+	RestorePlanSelection();
+	restoringSelection_ = false;
+	ShowOutfitSelection();
+}
+
+void LeveledListPreviewer::OnClosePlan(wxCommandEvent& WXUNUSED(event)) {
+	Config.SetValue("LLPreviewer/PlacementsDir", std::string());
+	LoadPlacementPlan();
+	// The browser's selection is shown again.
+	selectedOutfit_ = nullptr;
+	wxTreeItemId selection = outfitList->GetSelection();
+	auto* d = selection.IsOk() ? dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(selection)) : nullptr;
+	if (d && d->kind == LLTreeItemData::Kind::Outfit && !d->unavailable && d->topIndex >= 0 && d->topIndex < static_cast<int>(filteredOutfits.size()))
+		selectedOutfit_ = filteredOutfits[d->topIndex];
+	ShowOutfitSelection();
+}
+
+void LeveledListPreviewer::LoadPlacementPlan() {
+	ReleasePlanEntry();
+	plan_ = placement::Plan();
+	planMissingParts_.clear();
+	const std::string dir = Config["LLPreviewer/PlacementsDir"];
+	if (dir.empty()) {
+		RefreshPlanTree();
+		planFacts_->Clear();
+		ShowPlanInOutfitsBox(false);
+		return;
+	}
+	plan_ = placement::LoadPlan(std::filesystem::u8path(dir));
+	size_t outfits = 0;
+	size_t placed = 0;
+	size_t incomplete = 0;
+	for (const placement::PluginPlan& plugin : plan_.plugins) {
+		outfits += plugin.outfits.size();
+		if (plugin.status == placement::PluginStatus::Placed)
+			++placed;
+		// The Parts the load order doesn't have, per Outfit
+		std::vector<std::string>& missing = planMissingParts_.emplace_back(plugin.outfits.size());
+		for (size_t o = 0; o < plugin.outfits.size(); ++o) {
+			for (const placement::Part& part : plugin.outfits[o].parts)
+				if (!data.ArmoOfRecord(part.plugin, part.formId))
+					missing[o] += (missing[o].empty() ? "" : "; ") + placement::RecordText(part.editorId, part.plugin, part.formId);
+			if (!missing[o].empty()) {
+				++incomplete;
+				wxLogWarning("Placement Plan: %s, outfit '%s': Parts not in the load order: %s", plugin.plugin, plugin.outfits[o].name, missing[o]);
+			}
+		}
+	}
+	wxLogMessage("Placement Plan: %zu plugins (%zu placed), %zu outfits (%zu with Parts not in the load order) from '%s'", plan_.plugins.size(), placed, outfits, incomplete, dir);
+	for (const std::string& error : plan_.errors)
+		wxLogWarning("Placement Plan: %s", error);
+	RefreshPlanTree();
+	planFacts_->ChangeValue(wxString::Format(_("%zu plugins, %zu of them placed, with %zu outfits (%zu with Parts not in the load order)"), plan_.plugins.size(), placed, outfits, incomplete));
+	ShowPlanInOutfitsBox(true);
+}
+
+void LeveledListPreviewer::ShowPlanInOutfitsBox(bool show) {
+	planShown_ = show;
+	wxWindow* box = planPanel_->GetParent();
+	box->GetSizer()->Show(outfitsHeader_, !show, /*recursive*/ true);
+	outfitList->Show(!show);
+	planPanel_->Show(show);
+	box->Layout();
+	if (GetMenuBar())
+		GetMenuBar()->Enable(ID_ClosePlan, show);
+}
+
+void LeveledListPreviewer::RefreshPlanTree() {
+	{
+		// Some ports select while deleting; the old nodes may name another plan.
+		wxEventBlocker blocker(planTree_, wxEVT_TREE_SEL_CHANGED);
+		planTree_->DeleteAllItems();
+	}
+	wxTreeItemId root = planTree_->AddRoot(wxT("plan-root"));
+	AppendDefaultOutfitNode(planTree_, root);
+	if (!plan_.errors.empty()) {
+		auto* d = new LLTreeItemData();
+		d->kind = LLTreeItemData::Kind::PlanErrors;
+		d->tooltip = "Plan files the viewer couldn't read";
+		wxTreeItemId item = planTree_->AppendItem(root, wxString::Format(_("(%zu plan files not read)"), plan_.errors.size()), -1, -1, d);
+		planTree_->SetItemTextColour(item, wxColour(190, 40, 40));
+	}
+
+	// A plugin is listed if its name or one of its outfits matches the search.
+	const wxString query = planSearch_->GetValue().Lower();
+	auto matches = [&](const std::string& text) { return query.empty() || wxString::FromUTF8(text).Lower().Contains(query); };
+	for (size_t p = 0; p < plan_.plugins.size(); ++p) {
+		const placement::PluginPlan& plugin = plan_.plugins[p];
+		const bool pluginMatches = matches(plugin.plugin);
+		std::vector<size_t> shown;
+		for (size_t o = 0; o < plugin.outfits.size(); ++o)
+			if (pluginMatches || matches(plugin.outfits[o].name) || matches(plugin.outfits[o].outfitRecord))
+				shown.push_back(o);
+		if (!pluginMatches && shown.empty())
+			continue;
+
+		auto* pd = new LLTreeItemData();
+		pd->kind = LLTreeItemData::Kind::PlanPlugin;
+		pd->planPlugin = static_cast<int>(p);
+		wxString label;
+		switch (plugin.status) {
+			case placement::PluginStatus::Skipped:
+				label = wxString::Format(_("%s  (skipped)"), wxString::FromUTF8(plugin.plugin));
+				pd->tooltip = plugin.skipReason;
+				break;
+			case placement::PluginStatus::Consolidated:
+				label = wxString::Format(_("%s  (in %s)"), wxString::FromUTF8(plugin.plugin), wxString::FromUTF8(plugin.consolidatedInto));
+				pd->tooltip = "Its outfits are made with " + plugin.consolidatedInto;
+				break;
+			case placement::PluginStatus::Placed: label = wxString::Format("%s  (%zu)", wxString::FromUTF8(plugin.plugin), shown.size()); break;
+		}
+		wxTreeItemId pluginItem = planTree_->AppendItem(root, label, -1, -1, pd);
+		if (plugin.status != placement::PluginStatus::Placed)
+			planTree_->SetItemTextColour(pluginItem, wxColour(150, 150, 150));
+
+		for (size_t o : shown) {
+			const placement::Outfit& outfit = plugin.outfits[o];
+			auto* d = new LLTreeItemData();
+			d->kind = LLTreeItemData::Kind::PlanOutfit;
+			d->planPlugin = static_cast<int>(p);
+			d->planOutfit = static_cast<int>(o);
+			d->tooltip = outfit.outfitRecord;
+			const std::string& missing = planMissingParts_[p][o];
+			if (!missing.empty())
+				d->tooltip += "\nParts not in the load order: " + missing;
+			const std::string& kind = outfit.armorType.empty() ? outfit.outfitGroup : outfit.armorType;
+			wxTreeItemId item = planTree_->AppendItem(pluginItem, wxString::Format("%s  (L%d, %s)", wxString::FromUTF8(outfit.name), outfit.level, wxString::FromUTF8(kind)), -1, -1, d);
+			if (!missing.empty())
+				planTree_->SetItemTextColour(item, wxColour(150, 150, 150));
+		}
+		if (!query.empty() && !shown.empty())
+			planTree_->Expand(pluginItem);
+	}
+}
+
+void LeveledListPreviewer::RestorePlanSelection() {
+	const std::string last = Config["LLPreviewer/LastPlanOutfit"];
+	wxTreeItemId root = planTree_->GetRootItem();
+	wxTreeItemIdValue pluginCookie;
+	wxTreeItemId found = planTree_->GetFirstChild(root, pluginCookie); // "(Default outfit)"
+	bool isLast = false;
+	for (wxTreeItemId pluginItem = planTree_->GetNextChild(root, pluginCookie); pluginItem.IsOk() && !isLast && !last.empty(); pluginItem = planTree_->GetNextChild(root, pluginCookie)) {
+		wxTreeItemIdValue outfitCookie;
+		for (wxTreeItemId child = planTree_->GetFirstChild(pluginItem, outfitCookie); child.IsOk() && !isLast; child = planTree_->GetNextChild(pluginItem, outfitCookie)) {
+			auto* d = dynamic_cast<LLTreeItemData*>(planTree_->GetItemData(child));
+			const placement::Outfit* outfit = d && d->kind == LLTreeItemData::Kind::PlanOutfit ? PlanOutfitOf(plan_, *d) : nullptr;
+			if (outfit && PlanOutfitKey(*PlanPluginOf(plan_, *d), *outfit) == last) {
+				planTree_->Expand(pluginItem);
+				found = child;
+				isLast = true;
+			}
+		}
+	}
+	if (!found.IsOk())
+		return;
+	// Selecting the selected item again sends no event.
+	if (planTree_->GetSelection() == found)
+		SelectInOutfitsTree(planTree_, found);
+	else
+		planTree_->SelectItem(found);
+	planTree_->EnsureVisible(found);
+}
+
+void LeveledListPreviewer::ReleasePlanEntry() {
+	if (!planEntry_)
+		return;
+	if (currentOutfit == planEntry_.get())
+		ClearOutfitMeshes();
+	if (selectedOutfit_ == planEntry_.get())
+		selectedOutfit_ = nullptr;
+	planEntry_.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -2582,18 +2980,66 @@ void LeveledListPreviewer::OnHighWeightChanged(wxCommandEvent& event) {
 // ---------------------------------------------------------------------------
 
 void LeveledListPreviewer::OnOutfitSelected(wxTreeEvent& event) {
-	wxTreeItemId id = event.GetItem();
-	if (!id.IsOk())
+	SelectInOutfitsTree(dynamic_cast<wxTreeCtrl*>(event.GetEventObject()), event.GetItem());
+}
+
+void LeveledListPreviewer::SelectInOutfitsTree(wxTreeCtrl* tree, wxTreeItemId id) {
+	if (!tree || !id.IsOk())
 		return;
-	auto* d = dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(id));
+	auto* d = dynamic_cast<LLTreeItemData*>(tree->GetItemData(id));
 	if (!d)
 		return;
 
 	if (d->kind == LLTreeItemData::Kind::DefaultOutfit) {
 		selectedOutfit_ = nullptr;
-		Config.SetValue("LLPreviewer/LastOutfit", std::string());
+		Config.SetValue(tree == planTree_ ? "LLPreviewer/LastPlanOutfit" : "LLPreviewer/LastOutfit", std::string());
+		if (tree == planTree_)
+			planFacts_->ChangeValue(_("The selected NPC's default outfit"));
 		if (!restoringSelection_)
 			ShowOutfitSelection();
+		return;
+	}
+
+	if (d->kind == LLTreeItemData::Kind::PlanErrors) {
+		std::string facts = "Plan files not read:\n";
+		for (const std::string& error : plan_.errors)
+			facts += "  " + error + "\n";
+		planFacts_->ChangeValue(wxString::FromUTF8(facts));
+		return;
+	}
+
+	if (d->kind == LLTreeItemData::Kind::PlanPlugin) {
+		if (const placement::PluginPlan* plugin = PlanPluginOf(plan_, *d))
+			planFacts_->ChangeValue(wxString::FromUTF8(PlanPluginFacts(*plugin)));
+		return;
+	}
+
+	if (d->kind == LLTreeItemData::Kind::PlanOutfit) {
+		if (!PlanOutfitOf(plan_, *d))
+			return;
+		const placement::PluginPlan& plugin = *PlanPluginOf(plan_, *d);
+		const placement::Outfit& outfit = *PlanOutfitOf(plan_, *d);
+		// The Outfit, or what it takes the place of
+		std::optional<placement::ReplacedOutfit> replaced;
+		if (planVanillaCheck_->GetValue())
+			replaced = placement::FindReplaced(outfit, VanillaRecordsOf(data));
+		int groupCounter = 0;
+		auto entry = std::make_unique<lldata::OutfitEntry>(placement::BuildOutfitEntry(
+			plugin.plugin, replaced ? replaced->outfit : outfit,
+			[this](const placement::Part& part) { return data.PiecesOfRecord(part.plugin, part.formId); }, groupCounter));
+		// The plan's own Parts not in the load order were logged with the plan.
+		if (replaced && !entry->loadDiagnostics.empty())
+			wxLogWarning("Placement Plan: %s, outfit '%s': %s", plugin.plugin, entry->name, entry->loadDiagnostics);
+		planFacts_->ChangeValue(wxString::FromUTF8(PlanOutfitFacts(plugin, outfit, *entry, replaced ? &*replaced : nullptr)));
+		// The entry shown so far stays alive until the new one is shown.
+		std::unique_ptr<lldata::OutfitEntry> previous = std::move(planEntry_);
+		planEntry_ = std::move(entry);
+		selectedOutfit_ = planEntry_.get();
+		Config.SetValue("LLPreviewer/LastPlanOutfit", PlanOutfitKey(plugin, outfit));
+		if (!restoringSelection_)
+			ShowOutfitSelection();
+		if (previous && currentOutfit == previous.get())
+			ClearOutfitMeshes();
 		return;
 	}
 
@@ -3349,11 +3795,12 @@ void LeveledListPreviewer::ShowOutfitSelection() {
 	}
 
 	// The selected outfit's variants
-	wxTreeItemId selection = outfitList ? outfitList->GetSelection() : wxTreeItemId();
-	auto* d = selection.IsOk() ? dynamic_cast<LLTreeItemData*>(outfitList->GetItemData(selection)) : nullptr;
-	if (d && (d->kind == LLTreeItemData::Kind::Outfit || d->kind == LLTreeItemData::Kind::DefaultOutfit)) {
-		PopulateVariantSubtree(outfitList, selection);
-		outfitList->Expand(selection);
+	wxTreeCtrl* tree = OutfitsTree();
+	wxTreeItemId selection = tree ? tree->GetSelection() : wxTreeItemId();
+	auto* d = selection.IsOk() ? dynamic_cast<LLTreeItemData*>(tree->GetItemData(selection)) : nullptr;
+	if (d && (d->kind == LLTreeItemData::Kind::Outfit || d->kind == LLTreeItemData::Kind::DefaultOutfit || d->kind == LLTreeItemData::Kind::PlanOutfit)) {
+		PopulateVariantSubtree(tree, selection);
+		tree->Expand(selection);
 	}
 	UpdateBodyTexturesButton();
 	RefreshMeshOverlay();
@@ -3361,6 +3808,10 @@ void LeveledListPreviewer::ShowOutfitSelection() {
 }
 
 void LeveledListPreviewer::OnSaveOutfit(wxCommandEvent& WXUNUSED(event)) {
+	if (selectedOutfit_ && selectedOutfit_ == planEntry_.get()) {
+		wxMessageBox(_("The Placement Plan's outfits aren't records of the load order, so they can't become an NPC's default outfit. Close the plan (File menu) to choose the outfit in the outfit browser."), _("Save as Default Outfit"), wxICON_INFORMATION, this);
+		return;
+	}
 	if (currentHeadNpc.first.empty() || !data.FindNpc(currentHeadNpc)) {
 		wxMessageBox(_("Select an NPC first."), _("Save as Default Outfit"), wxICON_INFORMATION, this);
 		return;
@@ -3471,13 +3922,13 @@ void LeveledListPreviewer::OnSaveOutfit(wxCommandEvent& WXUNUSED(event)) {
 	Config.SetValue("LLPreviewer/LastOutfit", std::string());
 	LoadRememberedNpcWig();
 	SelectWigListEntry();
-	if (outfitList) {
+	if (wxTreeCtrl* tree = OutfitsTree()) {
 		wxTreeItemIdValue cookie;
-		wxTreeItemId first = outfitList->GetFirstChild(outfitList->GetRootItem(), cookie);
+		wxTreeItemId first = tree->GetFirstChild(tree->GetRootItem(), cookie);
 		const bool restoring = restoringSelection_;
 		restoringSelection_ = true;
 		if (first.IsOk())
-			outfitList->SelectItem(first);
+			tree->SelectItem(first);
 		restoringSelection_ = restoring;
 	}
 	ShowOutfitSelection();
@@ -4781,6 +5232,8 @@ void LeveledListPreviewer::OnClose(wxCloseEvent& WXUNUSED(event)) {
 		Config.SetValue("LLPreviewer/NpcBoxSash", listSplitter_->GetSashPosition());
 		Config.SetValue("LLPreviewer/WigBoxSash", listSplitter2_->GetSashPosition());
 	}
+	if (planSplitter_ && planShown_)
+		Config.SetValue("LLPreviewer/PlanFactsHeight", planSplitter_->GetSize().GetHeight() - planSplitter_->GetSashPosition());
 	if (outfitList) {
 		// Persist selected outfit name (column widths no longer apply — the
 		// outfit list is now a wxTreeCtrl).

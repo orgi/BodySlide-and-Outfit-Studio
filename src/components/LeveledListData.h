@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -241,6 +242,28 @@ public:
 
 	/// Get diagnostic info about the last load.
 	const std::string& GetLoadInfo() const { return loadInfo; }
+
+	/// The pieces of the ARMO that plugin ``plugin`` defines with local id ``localId``
+	/// (as its winning record has it), or nullopt when the load order has no such ARMO.
+	std::optional<std::vector<OutfitPiece>> PiecesOfRecord(const std::string& plugin, uint32_t localId) const;
+
+	/// An ARMO named by the plugin that defines it.
+	struct ArmoRecord {
+		std::string editorId;
+		std::string plugin;
+		uint32_t localId = 0;
+		std::vector<int> bodySlots;
+	};
+	/// The ARMO that plugin ``plugin`` defines with local id ``localId`` (as its
+	/// winning record has it), or nullopt when the load order has no such ARMO.
+	std::optional<ArmoRecord> ArmoOfRecord(const std::string& plugin, uint32_t localId) const;
+	/// The ARMOs of leveled list ``editorId`` (any case) as the game's master
+	/// files (.esm/.esl) leave it, before any other plugin's override: the
+	/// version of the last master file in load order that has the list, each
+	/// ARMO with the level of its entry. Nested lists are expanded the same way;
+	/// their ARMOs take the higher of the two levels. nullopt when no master
+	/// file has a list with this EditorID.
+	std::optional<std::vector<std::pair<uint16_t, ArmoRecord>>> VanillaListArmors(const std::string& editorId) const;
 
 	/// Set base data path for NIF resolution (Config["GameDataPath"]).
 	void SetBaseDataPath(const std::string& path) { baseDataPath = path; }
@@ -571,6 +594,12 @@ private:
 	std::unordered_map<FormId, struct CachedARMA> armaCache;
 	std::unordered_map<FormId, struct CachedTXST> txstCache;
 	std::unordered_map<FormId, struct CachedLVLI> lvliCache;
+	// LVLI → its version in the last master file (.esm/.esl) in load order that has it, and that file's PluginRank()
+	std::unordered_map<FormId, struct CachedLVLI> lvliVanilla;
+	std::unordered_map<FormId, size_t> lvliVanillaRank;
+	/// The cached ARMO plugin ``plugin`` defines with local id ``localId``, or null; ``formId`` gets its global FormID.
+	const struct CachedArmo* FindArmoOfRecord(const std::string& plugin, uint32_t localId, FormId& formId) const;
+	ArmoRecord ArmoRecordOf(FormId formId, const struct CachedArmo& armo) const;
 	std::unordered_map<FormId, struct CachedOTFT> otftCache;
 	std::unordered_map<FormId, struct CachedRACE> raceCache;		 // remapped RACE FormID → race info
 	std::unordered_map<FormId, struct CachedHeadPart> headPartCache; // remapped HDPT FormID → head part info

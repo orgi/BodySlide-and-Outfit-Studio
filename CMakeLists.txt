@@ -138,18 +138,6 @@ add_executable(OutfitStudio ${OSsources})
 add_executable(BodySlide ${BSsources})
 add_executable(LeveledListViewer ${LLsources})
 
-# Unit tests of the Leveled List Viewer's wx-free parts (CMake only, not the
-# .vcxproj files): cmake --build Release --target LeveledListViewerTests,
-# then ctest --test-dir Release.
-enable_testing()
-add_executable(LeveledListViewerTests
-	tests/PlacementPlanTests.cpp
-	tests/PlanOutfitTests.cpp
-	src/components/PlacementPlan.cpp
-	src/components/PlanOutfit.cpp
-	)
-add_test(NAME LeveledListViewerTests COMMAND LeveledListViewerTests)
-
 target_compile_definitions(OutfitStudio PRIVATE USE_FBXSDK)
 
 include(${wxWidgets_USE_FILE})
@@ -207,3 +195,15 @@ target_link_libraries(LeveledListViewer
 	cbpc
 	xml2
 	z)
+
+# Unit tests of the Leveled List Viewer's wx-free parts (CMake only, not the
+# .vcxproj files): cmake --build Release --target LeveledListViewerTests,
+# then ctest --test-dir Release.
+enable_testing()
+add_executable(LeveledListViewerTests
+	tests/PlacementPlanTests.cpp
+	tests/PlanOutfitTests.cpp
+	src/components/PlacementPlan.cpp
+	src/components/PlanOutfit.cpp
+	)
+add_test(NAME LeveledListViewerTests COMMAND LeveledListViewerTests)

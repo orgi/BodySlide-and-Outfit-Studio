@@ -61,7 +61,7 @@ TEST_CASE("a placed plugin with its Outfits") {
 	REQUIRE(plan.plugins.size() == 1);
 	const placement::PluginPlan& knights = plan.plugins[0];
 	CHECK(knights.plugin == "Knights.esp");
-	CHECK(knights.status == "placed");
+	CHECK(knights.status == placement::PluginStatus::Placed);
 	REQUIRE(knights.outfits.size() == 1);
 	const placement::Outfit& outfit = knights.outfits[0];
 	CHECK(outfit.name == "Knight");
@@ -108,10 +108,10 @@ TEST_CASE("skipped and consolidated plugins, sorted by name") {
 	CHECK(plan.errors.empty());
 	REQUIRE(plan.plugins.size() == 2);
 	CHECK(plan.plugins[0].plugin == "Armor_modular.esp");
-	CHECK(plan.plugins[0].status == "consolidated");
+	CHECK(plan.plugins[0].status == placement::PluginStatus::Consolidated);
 	CHECK(plan.plugins[0].consolidatedInto == "Armor.esp");
 	CHECK(plan.plugins[1].plugin == "broken mod.esp");
-	CHECK(plan.plugins[1].status == "skipped");
+	CHECK(plan.plugins[1].status == placement::PluginStatus::Skipped);
 	CHECK(plan.plugins[1].skipReason == "not installed");
 }
 
@@ -160,4 +160,39 @@ TEST_CASE("a missing folder is reported") {
 	CHECK(plan.plugins.empty());
 	REQUIRE(plan.errors.size() == 1);
 	CHECK(plan.errors[0].find("llv-plan-tests-does-not-exist") != std::string::npos);
+}
+
+TEST_CASE("a plan with a status this viewer doesn't know is reported, not read") {
+	TempDir dir("status");
+	dir.Write("Odd.esp.json", R"json({"plan_version": 2, "plugin": "Odd.esp", "status": "postponed",
+  "skip_reason": null, "consolidated_into": null, "outfits": [], "skipped_parts": []})json");
+
+	placement::Plan plan = placement::LoadPlan(dir.path);
+
+	CHECK(plan.plugins.empty());
+	REQUIRE(plan.errors.size() == 1);
+	CHECK(plan.errors[0].find("Odd.esp.json") != std::string::npos);
+	CHECK(plan.errors[0].find("postponed") != std::string::npos);
+}
+
+TEST_CASE("a Sublist position may have no level") {
+	TempDir dir("sublist-level");
+	dir.Write("Robes.esp.json", R"json({"plan_version": 2, "plugin": "Robes.esp", "status": "placed",
+  "skip_reason": null, "consolidated_into": null, "skipped_parts": [],
+  "outfits": [{"name": "Robe", "outfit_group": "Robe Outfit", "armor_type": "Clothing", "parts": [],
+    "level": 1, "tier": null, "clothing_group": null, "school": null,
+    "enchantment_sublists": [{"list": "SublistEnchRobes", "position": 2, "level": null, "school": "",
+      "vanilla_item": null}],
+    "leveled_lists": [], "generated_lists": [], "outfit_record": null, "why": []}]})json");
+
+	placement::Plan plan = placement::LoadPlan(dir.path);
+
+	CHECK(plan.errors.empty());
+	REQUIRE(plan.plugins.size() == 1);
+	REQUIRE(plan.plugins[0].outfits.size() == 1);
+	const placement::Outfit& outfit = plan.plugins[0].outfits[0];
+	CHECK_FALSE(outfit.tier.has_value());
+	REQUIRE(outfit.enchantmentSublists.size() == 1);
+	CHECK_FALSE(outfit.enchantmentSublists[0].level.has_value());
+	CHECK_FALSE(outfit.enchantmentSublists[0].vanillaItem.has_value());
 }

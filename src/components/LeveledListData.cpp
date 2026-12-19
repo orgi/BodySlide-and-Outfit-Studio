@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -36,6 +37,12 @@ static std::string ToLower(const std::string& s) {
 	std::string out = s;
 	std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return std::tolower(c); });
 	return out;
+}
+
+// True for a master file of the game by its name: .esm or .esl.
+static bool IsMasterFileName(const std::string& plugin) {
+	const std::string lower = ToLower(plugin);
+	return lower.size() > 4 && (lower.compare(lower.size() - 4, 4, ".esm") == 0 || lower.compare(lower.size() - 4, 4, ".esl") == 0);
 }
 
 static std::vector<int> DecodeBodySlots(uint32_t flags) {
@@ -682,6 +689,9 @@ void LeveledListData::LoadRecordsFromESP(const std::string& filepath, const std:
 
 	// Cache LVLI records. Overwrite (later master wins). Needed so OTFTs that
 	// reference leveled-item lists (variant outfits) can be expanded.
+	const std::string pluginName = wxFileName(wxString::FromUTF8(filepath)).GetFullName().ToStdString();
+	const bool masterFile = IsMasterFileName(pluginName);
+	const size_t rank = masterFile ? PluginRank(pluginName) : 0;
 	for (auto& li : reader.GetLeveledItems()) {
 		FormId remappedId = remapFid(li.formId);
 		CachedLVLI cl;
@@ -693,6 +703,14 @@ void LeveledListData::LoadRecordsFromESP(const std::string& filepath, const std:
 			if (!remapIsSafe(e.reference))
 				allSafe = false;
 			cl.entries.emplace_back(remapFid(e.reference), e.level);
+		}
+		// The lists as the master files leave them (VanillaListArmors())
+		if (masterFile) {
+			auto rankIt = lvliVanillaRank.find(remappedId);
+			if (rankIt == lvliVanillaRank.end() || rankIt->second <= rank) {
+				lvliVanillaRank[remappedId] = rank;
+				lvliVanilla[remappedId] = cl;
+			}
 		}
 		if (noClobber && lvliCache.count(remappedId))
 			continue;
@@ -734,6 +752,66 @@ static void AddPiecesFromArmo(lldata::FormId formId,
 							  const std::unordered_map<lldata::FormId, CachedARMA>& armaCache,
 							  const std::unordered_map<lldata::FormId, CachedTXST>& txstCache,
 							  std::vector<OutfitPiece>& outPieces);
+
+const CachedArmo* LeveledListData::FindArmoOfRecord(const std::string& plugin, uint32_t localId, FormId& formId) const {
+	uint16_t globalIdx = 0;
+	if (!FindLoadedPlugin(plugin, globalIdx))
+		return nullptr;
+	formId = EncodeFormId(globalIdx, localId);
+	auto armoIt = armoCache.find(formId);
+	return armoIt != armoCache.end() ? &armoIt->second : nullptr;
+}
+
+LeveledListData::ArmoRecord LeveledListData::ArmoRecordOf(FormId formId, const CachedArmo& armo) const {
+	return ArmoRecord{armo.editorId, LookupGlobalPluginName(FormIdPlugin(formId)), static_cast<uint32_t>(formId & 0x00FFFFFFu), DecodeBodySlots(armo.bodySlotFlags)};
+}
+
+std::optional<LeveledListData::ArmoRecord> LeveledListData::ArmoOfRecord(const std::string& plugin, uint32_t localId) const {
+	FormId formId = 0;
+	const CachedArmo* armo = FindArmoOfRecord(plugin, localId, formId);
+	if (!armo)
+		return std::nullopt;
+	return ArmoRecordOf(formId, *armo);
+}
+
+std::optional<std::vector<std::pair<uint16_t, LeveledListData::ArmoRecord>>> LeveledListData::VanillaListArmors(const std::string& editorId) const {
+	// Lowest FormID first, should several master files define a list with this EditorID.
+	const std::string wanted = ToLower(editorId);
+	std::optional<FormId> listId;
+	for (const auto& [formId, list] : lvliVanilla)
+		if ((!listId || formId < *listId) && ToLower(list.editorId) == wanted)
+			listId = formId;
+	if (!listId)
+		return std::nullopt;
+
+	std::vector<std::pair<uint16_t, ArmoRecord>> armors;
+	std::set<FormId> open; // the lists being expanded, against cycles
+	std::function<void(FormId, uint16_t)> collect = [&](FormId formId, uint16_t parentLevel) {
+		auto listIt = lvliVanilla.find(formId);
+		if (listIt == lvliVanilla.end() || !open.insert(formId).second)
+			return;
+		for (const auto& [ref, level] : listIt->second.entries) {
+			const uint16_t entryLevel = std::max(parentLevel, level);
+			if (auto armoIt = armoCache.find(ref); armoIt != armoCache.end())
+				armors.push_back({entryLevel, ArmoRecordOf(ref, armoIt->second)});
+			else
+				collect(ref, entryLevel);
+		}
+		open.erase(formId);
+	};
+	collect(*listId, 0);
+	return armors;
+}
+
+std::optional<std::vector<OutfitPiece>> LeveledListData::PiecesOfRecord(const std::string& plugin, uint32_t localId) const {
+	FormId formId = 0;
+	const CachedArmo* armo = FindArmoOfRecord(plugin, localId, formId);
+	if (!armo)
+		return std::nullopt;
+	std::vector<OutfitPiece> pieces;
+	AddPiecesFromArmo(formId, *armo, armoCache, armaCache, txstCache, pieces);
+	return pieces;
+}
 
 OutfitEntry LeveledListData::BuildOutfitFromOtft(FormId otftId, int& groupCounter, int* outPieces, int* outUnresolved) const {
 	OutfitEntry entry;
@@ -1162,6 +1240,8 @@ void LeveledListData::ResetCaches() {
 	armaCache.clear();
 	txstCache.clear();
 	lvliCache.clear();
+	lvliVanilla.clear();
+	lvliVanillaRank.clear();
 	otftCache.clear();
 	raceCache.clear();
 	raceByEditorId.clear();

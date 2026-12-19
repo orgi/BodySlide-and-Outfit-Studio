@@ -38,7 +38,7 @@ struct Part {
 struct SublistPosition {
 	std::string list;
 	int position = 0;
-	int level = 0;
+	std::optional<int> level;
 	std::string school; // empty when the vanilla item's enchantment is no school
 	std::optional<RecordRef> vanillaItem;
 };
@@ -69,11 +69,18 @@ struct SkippedPart {
 	std::string fromPlugin;
 };
 
+/// What MoLLi does with a plugin.
+enum class PluginStatus {
+	Placed,		  // its Outfits are placed
+	Consolidated, // its Parts are placed with another plugin's (consolidatedInto)
+	Skipped,	  // nothing of it is placed (skipReason)
+};
+
 /// One plugin's plan: its Outfits, or why it has none.
 struct PluginPlan {
 	std::string plugin;
-	std::string status; // "placed", "consolidated" or "skipped"
-	std::string skipReason;
+	PluginStatus status = PluginStatus::Placed;
+	std::string skipReason; // may also be set for a placed plugin: why another shard skipped it
 	std::string consolidatedInto;
 	std::vector<Outfit> outfits;
 	std::vector<SkippedPart> skippedParts;
@@ -84,9 +91,12 @@ struct Plan {
 	std::vector<std::string> errors; // one per file (or folder) that couldn't be read
 };
 
+/// A record as the plan's readers name it: "EditorID (013911~Skyrim.esm)".
+std::string RecordText(const std::string& editorId, const std::string& plugin, uint32_t formId);
+
 /// Read every plugin plan (<plugin>.json) of a placements/ folder. Files that
-/// can't be read (broken JSON, another plan_version) are left out and named in
-/// Plan::errors; so is a folder that doesn't exist.
+/// can't be read (broken JSON, another plan_version, an unknown status) are
+/// left out and named in Plan::errors; so is a folder that doesn't exist.
 Plan LoadPlan(const std::filesystem::path& dir);
 
 } // namespace placement
