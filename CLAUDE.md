@@ -10,7 +10,7 @@ NEVER reference or hard-code any local file path. Neither in the code nor in any
 
 ## Build & run
 
-* `./run-bodyslide.sh` — canonical build: configures CMake into `Release/` (`-DCMAKE_BUILD_TYPE=Release`), builds all targets, copies `res/` and the `OutfitStudio` binary into the BodySlide data dir, then launches `Release/BodySlide`.
+* `./run-bodyslide.sh` — canonical build: configures CMake into `Release/` (`-DCMAKE_BUILD_TYPE=Release`), builds all targets, copies `res/` and the `OutfitStudio` binary into the BodySlide data dir, then launches `Release/BodySlide`. The data dir is `WX_BODYSLIDE_DATA_DIR`, set in `local.env` (ignored by git, read by both scripts; also the place for other settings of this machine) or in the environment; without it the scripts stop before building.
 * `./run-llview.sh` — same build, then launches the standalone `Release/LeveledListViewer`.
 * Both scripts end by starting the GUI in the foreground and don't return until its window is closed, so run them in the background and judge the build by the CMake/make output. With `set -eu`, a failed build exits before the launch.
 * Build only (no launch): `cmake --build Release -j` (or `make -C Release <target>` for one of `BodySlide`, `OutfitStudio`, `LeveledListViewer`).
