@@ -237,6 +237,7 @@
     <ClInclude Include="src\components\GameSky.h" />
     <ClInclude Include="src\components\LeveledListData.h" />
     <ClInclude Include="src\components\PlacementPlan.h" />
+    <ClInclude Include="src\components\PlanOrder.h" />
     <ClInclude Include="src\components\PlanOutfit.h" />
     <ClInclude Include="src\files\ESPEditor.h" />
     <ClInclude Include="src\files\ESPReader.h" />
@@ -294,6 +295,7 @@
     <ClCompile Include="src\components\LeveledListData.cpp" />
     <ClCompile Include="src\components\LeveledListEdit.cpp" />
     <ClCompile Include="src\components\PlacementPlan.cpp" />
+    <ClCompile Include="src\components\PlanOrder.cpp" />
     <ClCompile Include="src\components\PlanOutfit.cpp" />
     <ClCompile Include="src\files\ESPEditor.cpp" />
     <ClCompile Include="src\files\ESPReader.cpp" />

@@ -89,6 +89,9 @@
     <ClInclude Include="src\components\PlacementPlan.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\PlanOrder.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\components\PlanOutfit.h">
       <Filter>Components</Filter>
     </ClInclude>
@@ -242,6 +245,9 @@
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\PlacementPlan.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\PlanOrder.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\PlanOutfit.cpp">

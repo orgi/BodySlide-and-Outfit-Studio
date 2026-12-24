@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -123,6 +124,7 @@ wxBEGIN_EVENT_TABLE(LeveledListPreviewer, wxFrame)
 	EVT_MENU(LeveledListPreviewer::ID_ReloadESP, LeveledListPreviewer::OnReloadESP)
 	EVT_MENU(LeveledListPreviewer::ID_OpenPlan, LeveledListPreviewer::OnOpenPlan)
 	EVT_MENU(LeveledListPreviewer::ID_ClosePlan, LeveledListPreviewer::OnClosePlan)
+	EVT_MENU(LeveledListPreviewer::ID_LimoFolder, LeveledListPreviewer::OnLimoFolder)
 	EVT_MENU(LeveledListPreviewer::ID_BodyTextures, LeveledListPreviewer::OnBodyTextures)
 	EVT_MENU(LeveledListPreviewer::ID_SaveOutfit, LeveledListPreviewer::OnSaveOutfit)
 	EVT_MENU(LeveledListPreviewer::ID_ToggleUntextured, LeveledListPreviewer::OnToggleUntextured)
@@ -157,6 +159,7 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	fileMenu->AppendSeparator();
 	fileMenu->Append(ID_OpenPlan, _("Open &Placement Plan..."), _("Review MoLLi's Placement Plan (its placements folder) in the Outfits box instead of the outfit browser"));
 	fileMenu->Append(ID_ClosePlan, _("&Close Placement Plan"), _("Show the outfit browser in the Outfits box again"));
+	fileMenu->Append(ID_LimoFolder, _("L&imo Staging Folder..."), _("The folder with Limo's lmm_mods.json, for sorting the plan's plugins by installation date"));
 	fileMenu->AppendSeparator();
 	fileMenu->Append(ID_OutputMod, _("Output &Mod..."), _("The folder (installed as a mod) and plugin everything the editor creates goes into"));
 	menuBar->Append(fileMenu, _("&File"));
@@ -177,6 +180,19 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	viewMenu->Check(ID_ToggleShadows, Config["ShadowsEnabled"] != "false");
 	viewMenu->AppendCheckItem(ID_ToggleContactShadows, _("&Contact Shadows\tC"), _("Community Shaders' screen-space shadows of the sun, as its settings have them"));
 	viewMenu->Check(ID_ToggleContactShadows, Config["ContactShadowsEnabled"] != "false");
+	viewMenu->AppendSeparator();
+	viewMenu->Append(ID_NextOutfit, _("&Next Outfit\tAlt+Down"), _("Show the Placement Plan's next outfit, going on into the next plugin"));
+	viewMenu->Append(ID_PreviousOutfit, _("&Previous Outfit\tAlt+Up"), _("Show the Placement Plan's previous outfit, going on into the previous plugin"));
+	Bind(wxEVT_MENU, [this](wxCommandEvent&) { StepPlanOutfit(true); }, ID_NextOutfit);
+	Bind(wxEVT_MENU, [this](wxCommandEvent&) { StepPlanOutfit(false); }, ID_PreviousOutfit);
+	// A focused drop-down list would open on these keys before the menu sees them.
+	Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& event) {
+		const int key = event.GetKeyCode();
+		if (planShown_ && event.GetModifiers() == wxMOD_ALT && (key == WXK_DOWN || key == WXK_UP))
+			StepPlanOutfit(key == WXK_DOWN);
+		else
+			event.Skip();
+	});
 	menuBar->Append(viewMenu, _("&View"));
 
 	SetMenuBar(menuBar);
@@ -400,6 +416,16 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	});
 	planHeader->Add(planVanillaCheck_, 0, wxALIGN_CENTER_VERTICAL);
 	planSizer->Add(planHeader, 0, wxEXPAND | wxALL, 5);
+	wxBoxSizer* planOrderSizer = new wxBoxSizer(wxHORIZONTAL);
+	planOrderSizer->Add(new wxStaticText(planPanel_, wxID_ANY, _("Sort plugins by:")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
+	planOrderChoice_ = new wxChoice(planPanel_, wxID_ANY);
+	for (const wxString& order : {_("Name"), _("Installation date (newest first)"), _("Number of outfits (most first)")})
+		planOrderChoice_->Append(order);
+	planOrderChoice_->SetSelection(std::clamp(Config.GetIntValue("LLPreviewer/PlanOrder"), 0, 2));
+	planOrderChoice_->SetToolTip(_("Installation dates come from the mod manager Limo (File > Limo Staging Folder)"));
+	planOrderChoice_->Bind(wxEVT_CHOICE, &LeveledListPreviewer::OnPlanOrderChanged, this);
+	planOrderSizer->Add(planOrderChoice_, 1, wxALIGN_CENTER_VERTICAL);
+	planSizer->Add(planOrderSizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 	// The tree and the facts pane split the box; in a sizer the tree would take it all.
 	planSplitter_ = new wxSplitterWindow(planPanel_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_3D | wxSP_LIVE_UPDATE);
 	planSplitter_->SetMinimumPaneSize(40);
@@ -913,6 +939,17 @@ std::string PlanOutfitKey(const placement::PluginPlan& plugin, const placement::
 	return plugin.plugin + "|" + (outfit.outfitRecord.empty() ? outfit.name : outfit.outfitRecord);
 }
 
+// The node whose variants ``item`` belongs to; ``item`` itself when it is no variant.
+wxTreeItemId OutfitNodeOf(const wxTreeCtrl* tree, wxTreeItemId item) {
+	while (item.IsOk()) {
+		auto* d = dynamic_cast<LLTreeItemData*>(tree->GetItemData(item));
+		if (!d || (d->kind != LLTreeItemData::Kind::Group && d->kind != LLTreeItemData::Kind::Variant))
+			break;
+		item = tree->GetItemParent(item);
+	}
+	return item;
+}
+
 // The plugin and Outfit a plan tree node names; null when the node names none of the plan.
 const placement::PluginPlan* PlanPluginOf(const placement::Plan& plan, const LLTreeItemData& d) {
 	return d.planPlugin >= 0 && d.planPlugin < static_cast<int>(plan.plugins.size()) ? &plan.plugins[d.planPlugin] : nullptr;
@@ -930,7 +967,15 @@ std::string JoinTexts(const std::vector<std::string>& texts) {
 	return joined;
 }
 
-std::string PlanPluginFacts(const placement::PluginPlan& plugin) {
+// "2026-01-31 18:05", in local time
+std::string DateText(std::int64_t secondsSinceEpoch) {
+	const std::time_t time = static_cast<std::time_t>(secondsSinceEpoch);
+	const std::tm* local = std::localtime(&time);
+	char text[32];
+	return local && std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", local) > 0 ? text : std::string();
+}
+
+std::string PlanPluginFacts(const placement::PluginPlan& plugin, const std::optional<std::int64_t>& installed) {
 	std::string facts = plugin.plugin + "\n";
 	switch (plugin.status) {
 		case placement::PluginStatus::Skipped: facts += "Skipped: " + plugin.skipReason + "\n"; break;
@@ -939,6 +984,8 @@ std::string PlanPluginFacts(const placement::PluginPlan& plugin) {
 	}
 	if (plugin.status != placement::PluginStatus::Skipped && !plugin.skipReason.empty())
 		facts += "Skipped in another shard: " + plugin.skipReason + "\n";
+	if (installed)
+		facts += "Installed: " + DateText(*installed) + "\n";
 	if (!plugin.skippedParts.empty()) {
 		facts += "\nParts in no outfit:\n";
 		for (const placement::SkippedPart& part : plugin.skippedParts) {
@@ -1113,6 +1160,7 @@ void LeveledListPreviewer::LoadPlacementPlan() {
 	wxLogMessage("Placement Plan: %zu plugins (%zu placed), %zu outfits (%zu with Parts not in the load order) from '%s'", plan_.plugins.size(), placed, outfits, incomplete, dir);
 	for (const std::string& error : plan_.errors)
 		wxLogWarning("Placement Plan: %s", error);
+	ReadInstallDates();
 	RefreshPlanTree();
 	planFacts_->ChangeValue(wxString::Format(_("%zu plugins, %zu of them placed, with %zu outfits (%zu with Parts not in the load order)"), plan_.plugins.size(), placed, outfits, incomplete));
 	ShowPlanInOutfitsBox(true);
@@ -1126,7 +1174,8 @@ void LeveledListPreviewer::ShowPlanInOutfitsBox(bool show) {
 	planPanel_->Show(show);
 	box->Layout();
 	if (GetMenuBar())
-		GetMenuBar()->Enable(ID_ClosePlan, show);
+		for (int id : {ID_ClosePlan, ID_NextOutfit, ID_PreviousOutfit})
+			GetMenuBar()->Enable(id, show);
 }
 
 void LeveledListPreviewer::RefreshPlanTree() {
@@ -1148,16 +1197,24 @@ void LeveledListPreviewer::RefreshPlanTree() {
 	// A plugin is listed if its name or one of its outfits matches the search.
 	const wxString query = planSearch_->GetValue().Lower();
 	auto matches = [&](const std::string& text) { return query.empty() || wxString::FromUTF8(text).Lower().Contains(query); };
+	std::vector<placement::ListedPlugin> listed;
+	std::vector<std::vector<size_t>> listedOutfits(plan_.plugins.size());
 	for (size_t p = 0; p < plan_.plugins.size(); ++p) {
 		const placement::PluginPlan& plugin = plan_.plugins[p];
 		const bool pluginMatches = matches(plugin.plugin);
-		std::vector<size_t> shown;
+		std::vector<size_t>& shown = listedOutfits[p];
 		for (size_t o = 0; o < plugin.outfits.size(); ++o)
 			if (pluginMatches || matches(plugin.outfits[o].name) || matches(plugin.outfits[o].outfitRecord))
 				shown.push_back(o);
-		if (!pluginMatches && shown.empty())
-			continue;
+		if (pluginMatches || !shown.empty())
+			listed.push_back({p, plugin.plugin, shown.size(), installDates_.Of(plugin.plugin)});
+	}
+	placement::SortPlugins(listed, PlanOrder());
 
+	for (const placement::ListedPlugin& entry : listed) {
+		const size_t p = entry.index;
+		const placement::PluginPlan& plugin = plan_.plugins[p];
+		const std::vector<size_t>& shown = listedOutfits[p];
 		auto* pd = new LLTreeItemData();
 		pd->kind = LLTreeItemData::Kind::PlanPlugin;
 		pd->planPlugin = static_cast<int>(p);
@@ -1195,6 +1252,127 @@ void LeveledListPreviewer::RefreshPlanTree() {
 		if (!query.empty() && !shown.empty())
 			planTree_->Expand(pluginItem);
 	}
+}
+
+placement::PluginOrder LeveledListPreviewer::PlanOrder() const {
+	return static_cast<placement::PluginOrder>(planOrderChoice_->GetSelection());
+}
+
+void LeveledListPreviewer::OnPlanOrderChanged(wxCommandEvent& WXUNUSED(event)) {
+	if (PlanOrder() == placement::PluginOrder::Installed && Config["LLPreviewer/LimoStagingDir"].empty() && !ChooseLimoFolder()) {
+		planOrderChoice_->SetSelection(std::clamp(Config.GetIntValue("LLPreviewer/PlanOrder"), 0, 2));
+		return;
+	}
+	Config.SetValue("LLPreviewer/PlanOrder", planOrderChoice_->GetSelection());
+	ReadInstallDates();
+	ReorderPlanTree();
+}
+
+void LeveledListPreviewer::OnLimoFolder(wxCommandEvent& WXUNUSED(event)) {
+	if (!ChooseLimoFolder() || PlanOrder() != placement::PluginOrder::Installed)
+		return;
+	ReadInstallDates();
+	ReorderPlanTree();
+}
+
+bool LeveledListPreviewer::ChooseLimoFolder() {
+	wxDirDialog dlg(this, _("Choose Limo's staging folder (the one with lmm_mods.json)"), wxString::FromUTF8(Config["LLPreviewer/LimoStagingDir"]), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+	if (dlg.ShowModal() != wxID_OK)
+		return false;
+	Config.SetValue("LLPreviewer/LimoStagingDir", std::string(dlg.GetPath().ToUTF8()));
+	return true;
+}
+
+void LeveledListPreviewer::ReadInstallDates() {
+	installDates_ = placement::InstallDates();
+	if (PlanOrder() != placement::PluginOrder::Installed || plan_.plugins.empty())
+		return;
+	wxBusyCursor wait;
+	installDates_ = placement::LoadInstallDates(std::filesystem::u8path(DataPath()), std::filesystem::u8path(Config["LLPreviewer/LimoStagingDir"]));
+	for (const std::string& error : installDates_.errors)
+		wxLogWarning("Installation dates: %s", error);
+	std::vector<std::string> undated;
+	for (const placement::PluginPlan& plugin : plan_.plugins)
+		if (!installDates_.Of(plugin.plugin))
+			undated.push_back(plugin.plugin);
+	wxLogMessage("Installation dates: %zu of the plan's %zu plugins have one", plan_.plugins.size() - undated.size(), plan_.plugins.size());
+	if (undated.empty())
+		return;
+	wxLogWarning("Installation dates: none for %s", JoinTexts(undated));
+	SetStatusText(wxString::Format(_("%zu of %zu plugins have no installation date and are listed last; see the log"), undated.size(), plan_.plugins.size()));
+}
+
+void LeveledListPreviewer::ReorderPlanTree() {
+	auto dataOf = [this](const wxTreeItemId& item) { return dynamic_cast<LLTreeItemData*>(planTree_->GetItemData(item)); };
+	const wxTreeItemId selected = OutfitNodeOf(planTree_, planTree_->GetSelection());
+	const LLTreeItemData* d = selected.IsOk() ? dataOf(selected) : nullptr;
+	const std::optional<LLTreeItemData> old = d ? std::optional<LLTreeItemData>(*d) : std::nullopt;
+	RefreshPlanTree();
+	if (!old)
+		return;
+
+	wxTreeItemId found;
+	auto findIn = [&](const wxTreeItemId& parent) {
+		wxTreeItemIdValue cookie;
+		for (wxTreeItemId item = planTree_->GetFirstChild(parent, cookie); item.IsOk() && !found.IsOk(); item = planTree_->GetNextChild(parent, cookie)) {
+			const LLTreeItemData* data = dataOf(item);
+			if (data && data->kind == old->kind && data->planPlugin == old->planPlugin && data->planOutfit == old->planOutfit)
+				found = item;
+		}
+	};
+	const wxTreeItemId root = planTree_->GetRootItem();
+	findIn(root);
+	wxTreeItemIdValue cookie;
+	for (wxTreeItemId item = planTree_->GetFirstChild(root, cookie); item.IsOk() && !found.IsOk(); item = planTree_->GetNextChild(root, cookie))
+		findIn(item);
+	if (!found.IsOk())
+		return;
+	{
+		// The outfit is on display already.
+		wxEventBlocker blocker(planTree_, wxEVT_TREE_SEL_CHANGED);
+		planTree_->SelectItem(found);
+	}
+	if (old->kind == LLTreeItemData::Kind::PlanOutfit || old->kind == LLTreeItemData::Kind::DefaultOutfit) {
+		PopulateVariantSubtree(planTree_, found);
+		planTree_->Expand(found);
+	}
+	planTree_->EnsureVisible(found);
+}
+
+void LeveledListPreviewer::StepPlanOutfit(bool forward) {
+	if (!planShown_ || showingOutfit_ || isLoadingESP_)
+		return;
+	const wxTreeItemId selected = OutfitNodeOf(planTree_, planTree_->GetSelection());
+
+	// The listed Outfits, and how many of them are above the selection
+	std::vector<wxTreeItemId> outfits;
+	size_t above = 0;
+	bool onOutfit = false;
+	const wxTreeItemId root = planTree_->GetRootItem();
+	wxTreeItemIdValue cookie;
+	for (wxTreeItemId item = planTree_->GetFirstChild(root, cookie); item.IsOk(); item = planTree_->GetNextChild(root, cookie)) {
+		if (item == selected)
+			above = outfits.size();
+		wxTreeItemIdValue outfitCookie;
+		for (wxTreeItemId child = planTree_->GetFirstChild(item, outfitCookie); child.IsOk(); child = planTree_->GetNextChild(item, outfitCookie)) {
+			auto* d = dynamic_cast<LLTreeItemData*>(planTree_->GetItemData(child));
+			if (!d || d->kind != LLTreeItemData::Kind::PlanOutfit)
+				continue;
+			if (child == selected) {
+				above = outfits.size();
+				onOutfit = true;
+			}
+			outfits.push_back(child);
+		}
+	}
+	const std::optional<size_t> next = placement::StepOutfit(outfits.size(), above, onOutfit, forward);
+	if (!next || outfits[*next] == selected)
+		return;
+	planTree_->SelectItem(outfits[*next]);
+	// The variants below the Outfit left behind belong to the one shown before.
+	if (onOutfit)
+		planTree_->DeleteChildren(selected);
+	planTree_->EnsureVisible(outfits[*next]);
 }
 
 void LeveledListPreviewer::RestorePlanSelection() {
@@ -3010,7 +3188,7 @@ void LeveledListPreviewer::SelectInOutfitsTree(wxTreeCtrl* tree, wxTreeItemId id
 
 	if (d->kind == LLTreeItemData::Kind::PlanPlugin) {
 		if (const placement::PluginPlan* plugin = PlanPluginOf(plan_, *d))
-			planFacts_->ChangeValue(wxString::FromUTF8(PlanPluginFacts(*plugin)));
+			planFacts_->ChangeValue(wxString::FromUTF8(PlanPluginFacts(*plugin, installDates_.Of(plugin->plugin))));
 		return;
 	}
 
@@ -3772,6 +3950,8 @@ void LeveledListPreviewer::ClearOutfitMeshes() {
 }
 
 void LeveledListPreviewer::ShowOutfitSelection() {
+	const bool showingAnother = showingOutfit_;
+	showingOutfit_ = true;
 	const lldata::NPCEntry* npc = currentHeadNpc.first.empty() ? nullptr : data.FindNpc(currentHeadNpc);
 	const lldata::OutfitEntry* outfit = selectedOutfit_ ? selectedOutfit_ : npc ? data.ResolveNpcDefaultOutfit(*npc) : nullptr;
 	if (outfit) {
@@ -3805,6 +3985,7 @@ void LeveledListPreviewer::ShowOutfitSelection() {
 	UpdateBodyTexturesButton();
 	RefreshMeshOverlay();
 	gls.RenderOneFrame();
+	showingOutfit_ = showingAnother;
 }
 
 void LeveledListPreviewer::OnSaveOutfit(wxCommandEvent& WXUNUSED(event)) {

@@ -12,6 +12,7 @@
 #include "../components/GameSky.h"
 #include "../components/LeveledListData.h"
 #include "../components/PlacementPlan.h"
+#include "../components/PlanOrder.h"
 #include "../components/SliderPresets.h"
 #include "../files/TriFile.h"
 #include "../render/GLSurface.h"
@@ -146,6 +147,7 @@ class LeveledListPreviewer : public wxFrame {
 	wxPanel* planPanel_ = nullptr;
 	wxSearchCtrl* planSearch_ = nullptr;
 	wxCheckBox* planVanillaCheck_ = nullptr; // shows what the selected Outfit replaces
+	wxChoice* planOrderChoice_ = nullptr;	 // its items are placement::PluginOrder's values
 	wxSplitterWindow* planSplitter_ = nullptr; // planTree_ | planFacts_
 	wxTreeCtrl* planTree_ = nullptr;
 	wxTextCtrl* planFacts_ = nullptr;
@@ -214,6 +216,11 @@ class LeveledListPreviewer : public wxFrame {
 	std::unique_ptr<lldata::OutfitEntry> planEntry_;
 	// [plugin][outfit] of plan_ → that Outfit's Parts the load order doesn't have (empty: none)
 	std::vector<std::vector<std::string>> planMissingParts_;
+	// The plan's plugins' installation dates, read while they are sorted by them.
+	placement::InstallDates installDates_;
+	// Showing an outfit handles pending events (wxLog::FlushActive()); stepping to
+	// another one meanwhile would free the one being loaded.
+	bool showingOutfit_ = false;
 	// While the lists are filled after loading, selecting in them only sets the selection.
 	bool restoringSelection_ = false;
 	// Body shape → its shader has Model_Space_Normals.
@@ -367,6 +374,17 @@ public:
 	void LoadPlacementPlan();
 	void ShowPlanInOutfitsBox(bool show);
 	void RefreshPlanTree();
+	placement::PluginOrder PlanOrder() const;
+	void OnPlanOrderChanged(wxCommandEvent& event);
+	// Lists the plan again in the chosen order; the selection and the outfit on display stay.
+	void ReorderPlanTree();
+	// Limo's staging folder (LLPreviewer/LimoStagingDir), which has the installation dates.
+	void OnLimoFolder(wxCommandEvent& event);
+	bool ChooseLimoFolder(); // false: cancelled
+	// Reads installDates_ if the plugins are sorted by them.
+	void ReadInstallDates();
+	// Shows the plan's next or previous Outfit, as the tree lists them.
+	void StepPlanOutfit(bool forward);
 	// Selects the plan Outfit chosen last (LLPreviewer/LastPlanOutfit), else "(Default outfit)".
 	void RestorePlanSelection();
 	// Drops planEntry_ and everything showing it.
@@ -608,6 +626,9 @@ private:
 		ID_NpcFemaleOnly,
 		ID_OpenPlan,
 		ID_ClosePlan,
+		ID_LimoFolder,
+		ID_NextOutfit,
+		ID_PreviousOutfit,
 	};
 };
 
