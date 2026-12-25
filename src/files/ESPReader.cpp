@@ -478,6 +478,14 @@ static ArmorAddonRecord ParseArmorAddon(const Record& rec, const ESPReader& read
 			aa.bodySlotFlags = ReadLE<uint32_t>(bodt->data.data());
 	}
 
+	// DNAM: starts with the male and the female priority
+	if (auto* dnam = rec.GetSubrecord("DNAM")) {
+		if (dnam->data.size() >= 2) {
+			aa.priorityMale = dnam->data[0];
+			aa.priorityFemale = dnam->data[1];
+		}
+	}
+
 	// MOD2: male 3rd person model
 	if (auto* mod2 = rec.GetSubrecord("MOD2"))
 		aa.modelMale = ReadString(mod2->data);

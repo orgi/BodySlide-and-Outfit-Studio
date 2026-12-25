@@ -14,6 +14,7 @@
 #include "../components/PlacementPlan.h"
 #include "../components/PlanOrder.h"
 #include "../components/SliderPresets.h"
+#include "../components/WornPartitions.h"
 #include "../files/TriFile.h"
 #include "../render/GLSurface.h"
 #include "../render/GameLighting.h"
@@ -115,6 +116,29 @@ class LeveledListPreviewer : public wxFrame {
 	// Body part tracking: shape name → set of NIF partition body part IDs
 	// (e.g. 32=SBP_32_BODY, 33=SBP_33_HANDS, 37=SBP_37_FEET)
 	std::unordered_map<std::string, std::set<uint16_t>> bodyShapePartMap;
+
+	// The partitions of the shapes with a BSDismemberSkinInstance (outfit, wig,
+	// body and head). Shapes with a plain NiSkinInstance have no entry.
+	struct DismemberParts {
+		std::vector<uint16_t> ids;	// partition → its id
+		std::vector<int> triParts;	// triangle → its partition, -1 for none
+		std::vector<bool> hidden;	// partition → its triangles aren't drawn
+		std::string loggedReasons; // wornparts::Drawn::reasons logged last
+	};
+	std::unordered_map<std::string, DismemberParts> dismemberParts_;
+	// The addons of the loaded outfit and wig pieces with their shapes.
+	struct LoadedAddon {
+		wornparts::Addon addon;
+		std::vector<std::string> shapes;
+		std::vector<std::pair<int, int>> useAnyPath;
+		bool hair = false;	 // a hair piece (wigShapes_)
+		bool npcWig = false; // of the wig layer
+	};
+	std::vector<LoadedAddon> loadedAddons_;
+	// The shapes of worn pieces of which other worn pieces hide every partition (ApplyWornPartitions).
+	std::set<std::string> coveredShapes_;
+	// The slots of the addons shown right now, as a mask (ApplyWornPartitions).
+	uint32_t shownAddonSlots_ = 0;
 
 	// Skin-tint marker: shape name → true if the shape's BSLightingShaderProperty
 	// has Skin Tint enabled (bslspShaderType == BSLSP_SKINTINT). The game engine
@@ -524,6 +548,19 @@ private:
 	// piece's shape off via the overlay re-reveals the corresponding race
 	// body part (and toggling it back on re-hides it).
 	void ApplyRaceBodyPartVisibility();
+	// Hides the partitions of the outfit's and the wig's shapes the game
+	// doesn't draw: those outside their addon's slots and those of a slot
+	// another shown addon with a higher priority has. Part of
+	// ApplyRaceBodyPartVisibility, which does the same for the actor's skin and head.
+	void ApplyWornPartitions();
+	// Reads the partitions of a loaded shape into dismemberParts_.
+	void ReadDismemberParts(nifly::NifFile& nif, nifly::NiShape* shape, const std::string& meshName);
+	// Draws a shape without the triangles of its hidden partitions, or whole
+	// if nothing would be left: then the caller hides the shape, and the user
+	// sees all of it when ticking it. Logs the reasons when they change.
+	void DrawPartitions(const std::string& meshName, const wornparts::Drawn& drawn);
+	// Drops the loaded addons of the outfit or of the wig layer with their shapes' partitions.
+	void ForgetAddons(bool npcWig);
 	void UpdateHeadVisibility();
 	void UpdateActiveSlotsAndVisibility();
 	void LoadPresetList();
@@ -557,8 +594,8 @@ private:
 	void ApplyUseAnyVisibility();
 	// False for the shapes of worn outfit and wig pieces that stay hidden until
 	// the user ticks them in the mesh overlay: untextured ones while the
-	// untextured-meshes toggle is off, and those the game doesn't draw. Code
-	// that shows a piece's shapes has to ask this.
+	// untextured-meshes toggle is off, and those the game doesn't draw or
+	// other pieces cover. Code that shows a piece's shapes has to ask this.
 	bool IsShapeShownByDefault(const std::string& shapeName) const;
 	// True iff every (groupId, variantIdx) in `path` matches the current
 	// activeIndex of the corresponding group. Groups whose own parent gate is

@@ -95,6 +95,9 @@
     <ClInclude Include="src\components\PlanOutfit.h">
       <Filter>Components</Filter>
     </ClInclude>
+    <ClInclude Include="src\components\WornPartitions.h">
+      <Filter>Components</Filter>
+    </ClInclude>
     <ClInclude Include="src\files\ESPEditor.h">
       <Filter>Files</Filter>
     </ClInclude>
@@ -251,6 +254,9 @@
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\components\PlanOutfit.cpp">
+      <Filter>Components</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components\WornPartitions.cpp">
       <Filter>Components</Filter>
     </ClCompile>
     <ClCompile Include="src\files\ESPEditor.cpp">

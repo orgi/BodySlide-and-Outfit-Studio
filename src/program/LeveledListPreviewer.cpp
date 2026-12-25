@@ -64,6 +64,13 @@ static float HairTintShare(NifFile& nif) {
 	return all > 0 ? static_cast<float>(hair) / static_cast<float>(all) : 0.0f;
 }
 
+static std::string JoinSlots(const std::vector<int>& slots) {
+	std::string text;
+	for (int slot : slots)
+		text += (text.empty() ? "" : ",") + std::to_string(slot);
+	return text;
+}
+
 // A piece on the hair slots only (its ARMO's) is a hair piece if its model
 // has Hair Tint shapes, and a wig if they hold at least this share of its
 // shaded vertices.
@@ -1815,6 +1822,7 @@ bool LeveledListPreviewer::LoadNifFromPath(const std::string& relativePath, cons
 		auto* shape = nif.FindBlockByName<NiShape>(shapeName);
 		if (shape) {
 			modelMeshes.emplace_back(shape, m);
+			ReadDismemberParts(nif, shape, m->shapeName);
 
 			NiVector<BSDismemberSkinInstance::PartitionInfo> partInfo;
 			std::vector<int> triParts;
@@ -2303,6 +2311,7 @@ void LeveledListPreviewer::ClearHeadMeshes() {
 		gls.DeleteMesh(name);
 		shapeNifSource.erase(name);
 		bodyShapePartMap.erase(name);
+		dismemberParts_.erase(name);
 		shapeMaterials.erase(name);
 		headGameVerts.erase(name);
 		headShapeNifName_.erase(name);
@@ -2514,6 +2523,7 @@ void LeveledListPreviewer::LoadHeadMesh(const lldata::NPCEntry& npc) {
 		auto* shape = nif.FindBlockByName<NiShape>(shapeName);
 		if (shape) {
 			modelMeshes.emplace_back(shape, m);
+			ReadDismemberParts(nif, shape, meshName);
 
 			NiVector<BSDismemberSkinInstance::PartitionInfo> partInfo;
 			std::vector<int> triParts;
@@ -2703,7 +2713,126 @@ void LeveledListPreviewer::UpdateHeadVisibility() {
 	ApplyRaceBodyPartVisibility();
 }
 
+void LeveledListPreviewer::ReadDismemberParts(NifFile& nif, NiShape* shape, const std::string& meshName) {
+	dismemberParts_.erase(meshName);
+	auto* skin = shape->HasSkinInstance() ? nif.GetHeader().GetBlock<BSDismemberSkinInstance>(shape->SkinInstanceRef()) : nullptr;
+	if (!skin)
+		return;
+
+	NiVector<BSDismemberSkinInstance::PartitionInfo> partInfo;
+	DismemberParts parts;
+	Mesh* m = gls.GetMesh(meshName);
+	if (!nif.GetShapePartitions(shape, partInfo, parts.triParts) || !m || parts.triParts.size() != static_cast<size_t>(m->nTris)) {
+		wxLogError("The partitions of shape '%s' can't be read (%zu triangles with a partition, %d in the mesh); all of it is drawn", meshName, parts.triParts.size(), m ? m->nTris : 0);
+		return;
+	}
+	for (size_t i = 0; i < partInfo.size(); ++i)
+		parts.ids.push_back(partInfo[i].partID);
+	parts.hidden.assign(parts.ids.size(), false);
+	dismemberParts_[meshName] = std::move(parts);
+}
+
+void LeveledListPreviewer::DrawPartitions(const std::string& meshName, const wornparts::Drawn& drawn) {
+	auto it = dismemberParts_.find(meshName);
+	Mesh* m = gls.GetMesh(meshName);
+	if (it == dismemberParts_.end() || !m || !m->renderTris)
+		return;
+	DismemberParts& parts = it->second;
+
+	if (parts.loggedReasons != drawn.reasons) {
+		parts.loggedReasons = drawn.reasons;
+		wxLogMessage("  Partitions of '%s': %s", meshName, drawn.reasons.empty() ? std::string("all drawn") : drawn.reasons);
+	}
+
+	std::vector<bool> hidden = drawn.nothing ? std::vector<bool>(parts.ids.size(), false) : drawn.hidden;
+	if (hidden == parts.hidden)
+		return;
+	parts.hidden = std::move(hidden);
+
+	// Only the index buffer changes: a hidden triangle becomes one without an
+	// area, in the picture as in the shadow maps. Normals and skinning keep the whole mesh.
+	for (int t = 0; t < m->nTris; ++t) {
+		const int part = parts.triParts[t];
+		const bool hide = part >= 0 && static_cast<size_t>(part) < parts.hidden.size() && parts.hidden[part];
+		m->renderTris[t] = hide ? Triangle(0, 0, 0) : m->tris[t];
+	}
+	m->QueueUpdate(Mesh::UpdateType::Indices);
+}
+
+void LeveledListPreviewer::ForgetAddons(bool npcWig) {
+	for (auto& loaded : loadedAddons_) {
+		if (loaded.npcWig != npcWig)
+			continue;
+		for (auto& name : loaded.shapes) {
+			dismemberParts_.erase(name);
+			coveredShapes_.erase(name);
+		}
+	}
+	loadedAddons_.erase(std::remove_if(loadedAddons_.begin(), loadedAddons_.end(), [&](const LoadedAddon& loaded) { return loaded.npcWig == npcWig; }), loadedAddons_.end());
+}
+
+void LeveledListPreviewer::ApplyWornPartitions() {
+	std::vector<const LoadedAddon*> worn;
+	for (auto& loaded : loadedAddons_) {
+		const bool isWorn = loaded.npcWig ? !npcWigCovered_ : IsUseAnyPathActive(loaded.useAnyPath) && !(loaded.hair && npcWigMode_ != WigMode::Default);
+		if (isWorn) {
+			worn.push_back(&loaded);
+			continue;
+		}
+		for (auto& name : loaded.shapes)
+			coveredShapes_.erase(name);
+	}
+
+	// The highest priority first: a piece gives way only to pieces decided before it.
+	std::stable_sort(worn.begin(), worn.end(), [](const LoadedAddon* a, const LoadedAddon* b) { return a->addon.priority > b->addon.priority; });
+
+	shownAddonSlots_ = 0;
+	std::vector<const wornparts::Addon*> shown;
+	for (const LoadedAddon* loaded : worn) {
+		for (auto& name : loaded->shapes) {
+			// The untextured-meshes toggle and the mesh list show these shapes whole.
+			auto parts = dismemberParts_.find(name);
+			if (parts == dismemberParts_.end() || undrawnShapes_.count(name) || untexturedShapes.count(name))
+				continue;
+			const wornparts::Drawn drawn = wornparts::DrawnOfPiece(parts->second.ids, loaded->addon, shown);
+			DrawPartitions(name, drawn);
+
+			// Only a change touches the shape, so that an overlay checkbox the user clicked stays as it is.
+			if (drawn.nothing == (coveredShapes_.count(name) != 0))
+				continue;
+			if (drawn.nothing)
+				coveredShapes_.insert(name);
+			else
+				coveredShapes_.erase(name);
+			const bool visible = IsShapeShownByDefault(name);
+			gls.SetMeshVisibility(name, visible);
+			auto cbIt = meshCheckboxes.find(name);
+			if (cbIt != meshCheckboxes.end() && cbIt->second)
+				cbIt->second->SetValue(visible);
+		}
+
+		// A piece the user unticked covers nothing. One that has no shape to
+		// untick, as the game draws none of them, still has its slots.
+		bool isShown = true;
+		for (auto& name : loaded->shapes) {
+			Mesh* m = gls.GetMesh(name);
+			if (m && (m->bVisible || coveredShapes_.count(name))) {
+				isShown = true;
+				break;
+			}
+			if (IsShapeShownByDefault(name))
+				isShown = false;
+		}
+		if (isShown) {
+			shown.push_back(&loaded->addon);
+			shownAddonSlots_ |= loaded->addon.slots;
+		}
+	}
+}
+
 void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
+	ApplyWornPartitions();
+
 	if (bodyShapeNames.empty() && headShapeNames.empty() && npcWigShapeNames_.empty() && wigShapes_.empty())
 		return;
 
@@ -2727,12 +2856,19 @@ void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
 	std::set<int> shownSlots;
 	for (auto& sn : outfitShapeNames) {
 		Mesh* m = gls.GetMesh(sn);
-		if (!m || !m->bVisible)
+		if (!m || (!m->bVisible && !coveredShapes_.count(sn)))
 			continue;
 		auto pit = bodyShapePartMap.find(sn);
 		if (pit != bodyShapePartMap.end() && !wigShapes_.count(sn)) {
+			auto parts = dismemberParts_.find(sn);
 			for (uint16_t p : pit->second) {
-				if (p == 32 || p == 33 || p == 37)
+				if (p != 32 && p != 33 && p != 37)
+					continue;
+				// A partition that isn't drawn covers nothing.
+				bool drawn = parts == dismemberParts_.end();
+				for (size_t i = 0; !drawn && i < parts->second.ids.size(); ++i)
+					drawn = parts->second.ids[i] == p && !parts->second.hidden[i];
+				if (drawn)
 					shownSlots.insert(static_cast<int>(p));
 			}
 		}
@@ -2752,20 +2888,33 @@ void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
 			gls.SetMeshVisibility(name, !wigCovered && IsShapeShownByDefault(name));
 		wxLogMessage("ApplyRaceBodyPartVisibility: default outfit wig -> %s", wigCovered ? "hide" : "show");
 		CallAfter([this]() { RefreshMeshOverlay(); });
+		ApplyWornPartitions();
 	}
 
-	// Race body parts (32/33/37): hide if a visible outfit shape covers the
-	// slot. Honour the global `showBody` toggle as an upper bound.
+	// The slots whose partitions of the actor's own meshes are hidden: the
+	// ones above and, for the other slots, those of the shown addons.
+	std::set<int> coveredSlots = shownSlots;
+	for (int slot = 30; slot <= 61; ++slot) {
+		if (wornparts::HasSlot(shownAddonSlots_, slot) && slot != 31 && slot != 32 && slot != 33 && slot != 37 && slot != 41)
+			coveredSlots.insert(slot);
+	}
+
+	// Race body parts: hide the partitions of the covered slots, and the shape
+	// if that is all of them. A shape without dismember data has slots 32/33/37
+	// or none. Honour the global `showBody` toggle as an upper bound.
 	for (auto& raceShape : bodyShapeNames) {
 		auto it = bodyShapePartMap.find(raceShape);
 		if (it == bodyShapePartMap.end())
 			continue;
 		bool overlap = false;
-		for (uint16_t p : it->second) {
-			if ((p == 32 || p == 33 || p == 37) && shownSlots.count(static_cast<int>(p))) {
-				overlap = true;
-				break;
-			}
+		auto parts = dismemberParts_.find(raceShape);
+		if (parts != dismemberParts_.end()) {
+			const wornparts::Drawn drawn = wornparts::DrawnOfActor(parts->second.ids, coveredSlots);
+			DrawPartitions(raceShape, drawn);
+			overlap = drawn.nothing;
+		}
+		else {
+			overlap = std::any_of(it->second.begin(), it->second.end(), [&](uint16_t p) { return (p == 32 || p == 33 || p == 37) && shownSlots.count(static_cast<int>(p)); });
 		}
 		raceBodyShapeCovered_[raceShape] = overlap;
 		bool desired = showBody && !overlap;
@@ -2779,19 +2928,26 @@ void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
 		}
 	}
 
-	// Hair: a shown wig replaces all of it. Another piece covers the hair
-	// shapes with a partition of its hair slots: 31 / 41, or 131 / 141 as
-	// head parts number them. A shape goes as a whole, also if it has a
-	// partition of the other hair slot. Only a change touches the shapes, so
-	// that an overlay checkbox the user clicked stays as it is.
+	// Hair: a shown wig replaces all of it. Another piece hides the hair's
+	// partitions of its hair slots: 31 / 41, or 131 / 141 as head parts number
+	// them. The other head shapes have partitions to hide too (the ears, 143).
+	// Only a change touches the shapes, so that an overlay checkbox the user
+	// clicked stays as it is.
 	bool wigShown = std::any_of(wigShapes_.begin(), wigShapes_.end(), [&](const std::string& name) {
 		Mesh* m = gls.GetMesh(name);
 		return m && m->bVisible;
 	});
-	for (const auto& meshName : headHairShapes_) {
-		bool covered = wigShown;
+	for (const auto& meshName : headShapeNames) {
+		const bool isHair = headHairShapes_.count(meshName) != 0;
+		bool covered = isHair && wigShown;
 		auto it = bodyShapePartMap.find(meshName);
-		if (!covered && it != bodyShapePartMap.end()) {
+		auto parts = dismemberParts_.find(meshName);
+		if (parts != dismemberParts_.end()) {
+			const wornparts::Drawn drawn = wornparts::DrawnOfActor(parts->second.ids, coveredSlots);
+			DrawPartitions(meshName, drawn);
+			covered = covered || drawn.nothing;
+		}
+		else if (isHair && !covered && it != bodyShapePartMap.end()) {
 			for (int slot : {31, 41}) {
 				if (shownSlots.count(slot) && (it->second.count(slot) || it->second.count(slot + 100)))
 					covered = true;
@@ -2802,7 +2958,7 @@ void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
 			continue;
 		known = covered;
 		gls.SetMeshVisibility(meshName, !covered);
-		wxLogMessage("ApplyRaceBodyPartVisibility: hair shape '%s' -> %s", meshName, covered ? "hide" : "show");
+		wxLogMessage("ApplyRaceBodyPartVisibility: head shape '%s' -> %s", meshName, covered ? "hide" : "show");
 		auto cbIt = meshCheckboxes.find(meshName);
 		if (cbIt != meshCheckboxes.end() && cbIt->second)
 			cbIt->second->SetValue(!covered);
@@ -3315,6 +3471,7 @@ void LeveledListPreviewer::LoadOutfitMeshes(const lldata::OutfitEntry& outfit) {
 
 		untexturedShapes.clear();
 		undrawnShapes_.clear();
+		ForgetAddons(/*npcWig*/ false);
 
 		bodyShapeNames.clear();
 		outfitShapeNames.clear();
@@ -3568,6 +3725,7 @@ void LeveledListPreviewer::ClearNpcWig() {
 		untexturedShapes.erase(name);
 		undrawnShapes_.erase(name);
 	}
+	ForgetAddons(/*npcWig*/ true);
 	npcWigShapeNames_.clear();
 	npcWigSlots_.clear();
 	npcWigCovered_ = false;
@@ -3942,6 +4100,7 @@ void LeveledListPreviewer::ClearOutfitMeshes() {
 	shapeArmoBodySlots.clear();
 	untexturedShapes.clear();
 	undrawnShapes_.clear();
+	ForgetAddons(/*npcWig*/ false);
 	wigShapes_.clear();
 	useAnyGroups_.clear();
 	shapeUseAnyPath_.clear();
@@ -4777,6 +4936,15 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 
 	const bool isHair = OnlyHairSlots(piece.bodySlots) && HairTintShare(nif) > 0.0f;
 
+	LoadedAddon loadedAddon;
+	loadedAddon.addon.name = !piece.name.empty() ? piece.name : piece.editorId;
+	loadedAddon.addon.slots = piece.armaSlotFlags;
+	loadedAddon.addon.priority = ShowsMaleActor() ? piece.armaPriorityMale : piece.armaPriorityFemale;
+	loadedAddon.useAnyPath = piece.useAnyPath;
+	loadedAddon.hair = isHair;
+	loadedAddon.npcWig = &shapeNames == &npcWigShapeNames_;
+	wxLogMessage("  Addon slots [%s], priority %d", JoinSlots(piece.armaBodySlots), loadedAddon.addon.priority);
+
 	std::vector<std::pair<NiShape*, Mesh*>> modelMeshes;
 	for (auto& shapeName : nif.GetShapeNames()) {
 		std::string displayName = piecePrefix + shapeName;
@@ -4786,6 +4954,7 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		lighting_.SetShapeFlags(m->shapeName, GameLighting::ReadShapeFlags(nif, nif.FindBlockByName<NiShape>(shapeName)));
 
 		outfitShapeNifName_[m->shapeName] = shapeName;
+		loadedAddon.shapes.push_back(m->shapeName);
 		if (isHair)
 			wigShapes_.insert(m->shapeName);
 
@@ -4891,24 +5060,11 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 			shapeUseAnyPath_[m->shapeName] = piece.useAnyPath;
 		++loadedCount;
 
-		// In Skyrim, NIF dismember partitions drive dismemberment effects
-		// (decapitation, severed limbs) — they do NOT gate rendering. The
-		// engine renders every shape in the equipped ARMA's NIF regardless
-		// of whether its partition is in the ARMO's biped slot mask.
-		//
-		// The one exception we still want to mirror is "ARMO bundles a
-		// duplicate body / hands / feet shape" (common in cloaks, hoods,
-		// helmets that ship a rigged-reference body). Those would double
-		// up with the body/hands/feet NIFs we load separately for the NPC
-		// or default character. So we hide an outfit shape ONLY when:
-		//   * its partition is one of the canonical body-slot IDs
-		//     (32 = Body, 33 = Hands, 37 = Feet), AND
-		//   * the piece's ARMO doesn't itself declare that body slot
-		//     (i.e. it's not legitimately a body-replacing armor).
-		// Other partition IDs (calf 38, head 30/31, helmet 42, custom
-		// 130+ etc.) are dismember markers, not body bundles, so we leave
-		// those shapes visible.
+		// The partitions of a shape that stays visible are drawn or hidden
+		// one by one (ApplyWornPartitions).
 		if (auto* nifShape = nif.FindBlockByName<NiShape>(shapeName)) {
+			ReadDismemberParts(nif, nifShape, m->shapeName);
+
 			NiVector<BSDismemberSkinInstance::PartitionInfo> partInfo;
 			std::vector<int> triParts;
 			if (nif.GetShapePartitions(nifShape, partInfo, triParts)) {
@@ -4947,6 +5103,8 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		}
 	}
 
+	loadedAddons_.push_back(std::move(loadedAddon));
+
 	fsmp::WornItem item;
 	item.formId = piece.formId;
 	item.name = piece.name;
@@ -4966,6 +5124,8 @@ void LeveledListPreviewer::ApplyUseAnyVisibility() {
 }
 
 bool LeveledListPreviewer::IsShapeShownByDefault(const std::string& shapeName) const {
+	if (coveredShapes_.count(shapeName))
+		return false;
 	if (untexturedShapes.count(shapeName))
 		return showUntextured;
 	return !undrawnShapes_.count(shapeName);

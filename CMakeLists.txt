@@ -106,6 +106,7 @@ set(BSsources
 	src/components/PlacementPlan.cpp
 	src/components/PlanOrder.cpp
 	src/components/PlanOutfit.cpp
+	src/components/WornPartitions.cpp
 	src/files/HkxFile.cpp
 	src/program/BodySlideApp.cpp
 	src/program/NormalsGenDialog.cpp
@@ -129,6 +130,7 @@ set(LLsources
 	src/components/PlacementPlan.cpp
 	src/components/PlanOrder.cpp
 	src/components/PlanOutfit.cpp
+	src/components/WornPartitions.cpp
 	src/program/LeveledListApp.cpp
 	src/program/LeveledListPreviewer.cpp
 	src/program/NpcSkinDialog.cpp
@@ -206,8 +208,10 @@ add_executable(LeveledListViewerTests
 	tests/PlacementPlanTests.cpp
 	tests/PlanOrderTests.cpp
 	tests/PlanOutfitTests.cpp
+	tests/WornPartitionsTests.cpp
 	src/components/PlacementPlan.cpp
 	src/components/PlanOrder.cpp
 	src/components/PlanOutfit.cpp
+	src/components/WornPartitions.cpp
 	)
 add_test(NAME LeveledListViewerTests COMMAND LeveledListViewerTests)

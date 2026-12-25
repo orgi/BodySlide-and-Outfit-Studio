@@ -104,6 +104,10 @@ struct OutfitPiece {
 	// when their dismember partition is present in the ARMA's flag set; we
 	// mirror this in the previewer to hide rigging-only / collision shapes.
 	std::vector<int> armaBodySlots;
+	uint32_t armaSlotFlags = 0; // the same slots as the record's mask, bit 0 = slot 30
+	// ARMA DNAM: of the worn addons with a slot, the one with the highest priority draws its partition.
+	int armaPriorityMale = 0;
+	int armaPriorityFemale = 0;
 	std::vector<TextureOverride> textureOverrides;	   // per-shape texture swaps from ARMA MO3S (MO2S if it has no female model)
 	std::vector<TextureOverride> textureOverridesMale; // the same for nifPathMale: MO2S (MO3S if it has no male model or no MO2S)
 	// "Use Any" gating path. Each entry is a (groupId, variantIdx) gate the
@@ -721,6 +725,8 @@ struct CachedARMA {
 	std::string modelMale;	 // MOD2 — male 3rd person worn mesh
 	std::string modelFemale; // MOD3 — female 3rd person worn mesh
 	uint32_t bodySlotFlags = 0;
+	int priorityMale = 0; // DNAM
+	int priorityFemale = 0;
 	FormId raceFormId = 0;							  // RNAM — primary race (global plugin-space)
 	std::vector<FormId> additionalRaceFormIds;		  // MODL — additional races (global plugin-space)
 	std::vector<CachedAlternateTexture> altTexFemale; // MO3S

@@ -560,6 +560,8 @@ void LeveledListData::LoadRecordsFromESP(const std::string& filepath, const std:
 		cam.modelMale = aa.modelMale;
 		cam.modelFemale = aa.modelFemale;
 		cam.bodySlotFlags = aa.bodySlotFlags;
+		cam.priorityMale = aa.priorityMale;
+		cam.priorityFemale = aa.priorityFemale;
 		cam.raceFormId = aa.raceId != 0 ? remapFid(aa.raceId) : 0;
 		cam.skinTextureMale = aa.skinTextureMale != 0 ? remapFid(aa.skinTextureMale) : 0;
 		cam.skinTextureFemale = aa.skinTextureFemale != 0 ? remapFid(aa.skinTextureFemale) : 0;
@@ -1197,6 +1199,9 @@ static void AddPiecesFromArmo(lldata::FormId formId,
 			// (e.g. SMP/collision rigging meshes) whose partition isn't
 			// covered by this ARMA.
 			piece.armaBodySlots = DecodeBodySlots(arma->bodySlotFlags);
+			piece.armaSlotFlags = arma->bodySlotFlags;
+			piece.armaPriorityMale = arma->priorityMale;
+			piece.armaPriorityFemale = arma->priorityFemale;
 
 			auto addOverrides = [&](const std::vector<CachedAlternateTexture>& altTexList, std::vector<TextureOverride>& out) {
 				for (auto& at : altTexList) {
@@ -1523,6 +1528,8 @@ bool LeveledListData::LoadESP(const std::string& filepath) {
 		cam.modelMale = aa.modelMale;
 		cam.modelFemale = aa.modelFemale;
 		cam.bodySlotFlags = aa.bodySlotFlags;
+		cam.priorityMale = aa.priorityMale;
+		cam.priorityFemale = aa.priorityFemale;
 		cam.raceFormId = aa.raceId;																// main-ESP FormIDs need no remap
 		cam.additionalRaceFormIds.assign(aa.additionalRaces.begin(), aa.additionalRaces.end()); // main-ESP FormIDs need no remap
 		cam.skinTextureMale = aa.skinTextureMale;
