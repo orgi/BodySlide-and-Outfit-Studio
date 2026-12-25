@@ -2748,8 +2748,8 @@ void LeveledListPreviewer::ApplyRaceBodyPartVisibility() {
 	bool wigCovered = std::any_of(npcWigSlots_.begin(), npcWigSlots_.end(), [&](int slot) { return shownSlots.count(slot) != 0; });
 	if (wigCovered != npcWigCovered_) {
 		npcWigCovered_ = wigCovered;
-		for (auto& name : npcWigDisplayShapes_)
-			gls.SetMeshVisibility(name, !wigCovered);
+		for (auto& name : npcWigShapeNames_)
+			gls.SetMeshVisibility(name, !wigCovered && IsShapeShownByDefault(name));
 		wxLogMessage("ApplyRaceBodyPartVisibility: default outfit wig -> %s", wigCovered ? "hide" : "show");
 		CallAfter([this]() { RefreshMeshOverlay(); });
 	}
@@ -3313,7 +3313,8 @@ void LeveledListPreviewer::LoadOutfitMeshes(const lldata::OutfitEntry& outfit) {
 				++it;
 		}
 
-		untexturedShapes.erase(std::remove_if(untexturedShapes.begin(), untexturedShapes.end(), isNotHead), untexturedShapes.end());
+		untexturedShapes.clear();
+		undrawnShapes_.clear();
 
 		bodyShapeNames.clear();
 		outfitShapeNames.clear();
@@ -3564,10 +3565,10 @@ void LeveledListPreviewer::ClearNpcWig() {
 		outfitGameVerts.erase(name);
 		outfitShapeNifName_.erase(name);
 		wigShapes_.erase(name);
-		untexturedShapes.erase(std::remove(untexturedShapes.begin(), untexturedShapes.end(), name), untexturedShapes.end());
+		untexturedShapes.erase(name);
+		undrawnShapes_.erase(name);
 	}
 	npcWigShapeNames_.clear();
-	npcWigDisplayShapes_.clear();
 	npcWigSlots_.clear();
 	npcWigCovered_ = false;
 }
@@ -3939,6 +3940,8 @@ void LeveledListPreviewer::ClearOutfitMeshes() {
 	outfitShapeNames.clear();
 	outfitGameVerts.clear();
 	shapeArmoBodySlots.clear();
+	untexturedShapes.clear();
+	undrawnShapes_.clear();
 	wigShapes_.clear();
 	useAnyGroups_.clear();
 	shapeUseAnyPath_.clear();
@@ -4149,11 +4152,6 @@ void LeveledListPreviewer::LoadNpcWig() {
 			npcWigSlots_.insert(piece.bodySlots.begin(), piece.bodySlots.end());
 			LoadOutfitPieceShapes(piece, npcWigShapeNames_, "_wig_", loadedCount, [this]() { return !npcWigCovered_; });
 		}
-		for (auto& name : npcWigShapeNames_) {
-			Mesh* m = gls.GetMesh(name);
-			if (m && m->bVisible)
-				npcWigDisplayShapes_.push_back(name);
-		}
 	}
 	ApplyRaceBodyPartVisibility();
 }
@@ -4343,7 +4341,7 @@ bool LeveledListPreviewer::AddNifShapeTextures(NifFile* fromNif, const std::stri
 
 	wxLogMessage("  result for '%s': hasDiffuse=%d glMat=%s visible=%d", wxString(shapeName), hasDiffuse ? 1 : 0, glMat ? "ok" : "NULL", m->bVisible ? 1 : 0);
 
-	return hasDiffuse;
+	return !texFiles[0].empty();
 }
 
 // ---------------------------------------------------------------------------
@@ -4806,20 +4804,21 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		const std::vector<lldata::TextureOverride>& pieceOverrides = PieceTextureOverrides(piece);
 		const std::vector<lldata::TextureOverride>* overrides = pieceOverrides.empty() ? nullptr : &pieceOverrides;
 		// Pass original shapeName for texture override matching (overrides use NIF shape names)
-		bool hasTexture = AddNifShapeTextures(&nif, shapeName, overrides, m->shapeName);
-		if (!hasTexture) {
-			// Track for the "Show untextured" toggle but do NOT hide the
-			// shape: missing textures should be visible as the default
-			// untextured material (mirrors BodySlide's preview behaviour).
-			untexturedShapes.push_back(m->shapeName);
-		}
+		bool hasTexturePath = AddNifShapeTextures(&nif, shapeName, overrides, m->shapeName);
 
-		// Hide non-rendered helper shapes (SMP / collision / cloth-driver
-		// rigging meshes). The game uses two independent gates and we
-		// mirror both:
+		// Hide helper shapes (SMP / collision / cloth-driver rigging meshes)
+		// by default. A shape is hidden when ANY of these applies:
 		//   1. Shader property absent — authors strip the shader so the
 		//      shape never reaches the render pipeline.
-		//   2. `BSDismemberSkinInstance` present AND all biped-range
+		//   2. A shader without a diffuse texture path. A display choice of
+		//      the previewer, not a rule of the game. A path to a missing
+		//      file doesn't count: that shape stays visible in the default
+		//      untextured material (mirrors BodySlide's preview behaviour).
+		//      Skin-tinted shapes get the skin's textures
+		//      (ReconcileBodyAndOutfitShapes), and effect shaders can draw
+		//      their color without a texture.
+		//   3. The Hidden flag of the shape (NiAVObject flags, bit 0).
+		//   4. `BSDismemberSkinInstance` present AND all biped-range
 		//      partitions (30..61) are outside the ARMA's BOD2/BODT
 		//      flag set. The engine only consults dismember partitions
 		//      when the shape carries one; shapes using plain
@@ -4829,18 +4828,27 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 		//      Paragon Fey Lower's collision is hidden (uses
 		//      `BSDismemberSkinInstance` with partition 32, which is
 		//      not in the ARMA flags).
-		// A shape is hidden when EITHER gate trips.
-		bool hideShape = false;
+		// The untextured-meshes toggle shows the shapes of 1 and 2.
 		std::string hideReason;
 		if (auto* nifShape = nif.FindBlockByName<NiShape>(shapeName)) {
 			modelMeshes.emplace_back(nifShape, m);
 
 			NiShader* shader = nif.GetShader(nifShape);
 			if (!shader) {
-				hideShape = true;
+				untexturedShapes.insert(m->shapeName);
 				hideReason = "no shader property";
 			}
-			else if (!piece.armaBodySlots.empty() && nifShape->HasSkinInstance()) {
+			else if (!hasTexturePath && !shader->IsSkinTinted() && !dynamic_cast<BSEffectShaderProperty*>(shader)) {
+				untexturedShapes.insert(m->shapeName);
+				hideReason = "no diffuse texture path";
+			}
+
+			if (nifShape->flags & 1) {
+				undrawnShapes_.insert(m->shapeName);
+				hideReason += (hideReason.empty() ? "" : ", ") + std::string("Hidden flag");
+			}
+
+			if (shader && !piece.armaBodySlots.empty() && nifShape->HasSkinInstance()) {
 				auto* skinRef = nifShape->SkinInstanceRef();
 				BSDismemberSkinInstance* dismember = skinRef ? nif.GetHeader().GetBlock<BSDismemberSkinInstance>(*skinRef) : nullptr;
 				if (dismember) {
@@ -4861,14 +4869,14 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 							}
 						}
 						if (hasBipedPart && !anyMatch) {
-							hideShape = true;
-							hideReason = "biped partitions not in ARMA slots";
+							undrawnShapes_.insert(m->shapeName);
+							hideReason += (hideReason.empty() ? "" : ", ") + std::string("biped partitions not in ARMA slots");
 						}
 					}
 				}
 			}
 		}
-		if (hideShape) {
+		if (!IsShapeShownByDefault(m->shapeName)) {
 			wxLogMessage("  Hiding outfit shape '%s' (%s)", m->shapeName, hideReason);
 			gls.SetMeshVisibility(m->shapeName, false);
 		}
@@ -4953,15 +4961,14 @@ void LeveledListPreviewer::LoadOutfitPieceShapes(const lldata::OutfitPiece& piec
 }
 
 void LeveledListPreviewer::ApplyUseAnyVisibility() {
-	std::set<std::string> untexturedSet(untexturedShapes.begin(), untexturedShapes.end());
-	for (auto& [shapeName, path] : shapeUseAnyPath_) {
-		bool active = IsUseAnyPathActive(path);
-		// Respect the untextured-meshes toggle: a shape with no valid texture
-		// stays hidden when `showUntextured` is off, even if its gate is open.
-		if (active && !showUntextured && untexturedSet.count(shapeName))
-			active = false;
-		gls.SetMeshVisibility(shapeName, active);
-	}
+	for (auto& [shapeName, path] : shapeUseAnyPath_)
+		gls.SetMeshVisibility(shapeName, IsUseAnyPathActive(path) && IsShapeShownByDefault(shapeName));
+}
+
+bool LeveledListPreviewer::IsShapeShownByDefault(const std::string& shapeName) const {
+	if (untexturedShapes.count(shapeName))
+		return showUntextured;
+	return !undrawnShapes_.count(shapeName);
 }
 
 void LeveledListPreviewer::RefreshMeshOverlay() {
@@ -5048,7 +5055,7 @@ void LeveledListPreviewer::RefreshMeshOverlay() {
 
 	// The default outfit's wig, while the actor wears it.
 	if (!npcWigCovered_) {
-		auto wigCat = buildCategory("Wig", npcWigDisplayShapes_, [this](const std::string& n) -> std::string {
+		auto wigCat = buildCategory("Wig", npcWigShapeNames_, [this](const std::string& n) -> std::string {
 			auto it = outfitShapeNifName_.find(n);
 			return it != outfitShapeNifName_.end() ? it->second : n;
 		});
@@ -5156,22 +5163,27 @@ void LeveledListPreviewer::RefreshMeshOverlay() {
 				grpSizer->AddSpacer(18);
 			}
 
-			// NIF-level checkbox toggles all shapes in this group
+			// The NIF-level checkbox shows the shapes shown by default (all of
+			// them if there are none) and hides every shape in this group.
+			bool anyByDefault = std::any_of(grp.shapes.begin(), grp.shapes.end(), [this](const ShapeEntry& e) { return IsShapeShownByDefault(e.shapeName); });
 			bool allVisible = true;
-			for (auto& e : grp.shapes)
-				if (!e.visible) {
+			std::set<std::string> grpShown;
+			for (auto& e : grp.shapes) {
+				if (anyByDefault && !IsShapeShownByDefault(e.shapeName))
+					continue;
+				grpShown.insert(e.shapeName);
+				if (!e.visible)
 					allVisible = false;
-					break;
-				}
+			}
 
 			wxCheckBox* grpCb = new wxCheckBox(meshOverlayPanel, wxID_ANY, wxString::FromUTF8(grp.displayName));
 			grpCb->SetValue(allVisible);
 			std::vector<std::string> grpShapeNames;
 			for (auto& e : grp.shapes)
 				grpShapeNames.push_back(e.shapeName);
-			grpCb->Bind(wxEVT_CHECKBOX, [this, grpShapeNames](wxCommandEvent& ev) {
-				bool vis = ev.IsChecked();
+			grpCb->Bind(wxEVT_CHECKBOX, [this, grpShapeNames, grpShown](wxCommandEvent& ev) {
 				for (auto& sn : grpShapeNames) {
+					bool vis = ev.IsChecked() && grpShown.count(sn);
 					gls.SetMeshVisibility(sn, vis);
 					auto cbIt = meshCheckboxes.find(sn);
 					if (cbIt != meshCheckboxes.end() && cbIt->second)
@@ -5233,8 +5245,15 @@ void LeveledListPreviewer::RefreshMeshOverlay() {
 
 void LeveledListPreviewer::OnToggleUntextured(wxCommandEvent& event) {
 	showUntextured = event.IsChecked();
-	for (auto& name : untexturedShapes)
-		gls.SetMeshVisibility(name, showUntextured);
+	for (auto& name : untexturedShapes) {
+		// Shapes of variants not selected and of a replaced wig stay hidden.
+		auto path = shapeUseAnyPath_.find(name);
+		bool worn = path == shapeUseAnyPath_.end() || IsUseAnyPathActive(path->second);
+		if (npcWigCovered_ && std::find(npcWigShapeNames_.begin(), npcWigShapeNames_.end(), name) != npcWigShapeNames_.end())
+			worn = false;
+		gls.SetMeshVisibility(name, worn && showUntextured);
+	}
+	ApplyRaceBodyPartVisibility();
 	SyncMeshOverlayStates();
 	gls.RenderOneFrame();
 }

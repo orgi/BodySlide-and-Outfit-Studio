@@ -52,7 +52,9 @@ class LeveledListPreviewer : public wxFrame {
 	GLSurface gls;
 	GameLighting lighting_; // the sun, its shadow and the sky light on the shown meshes
 	std::unordered_map<std::string, GLMaterial*> shapeMaterials;
-	std::vector<std::string> untexturedShapes; // shapes with no diffuse texture
+	// Shapes of outfit and wig pieces hidden by default, see IsShapeShownByDefault().
+	std::set<std::string> untexturedShapes;	   // no shader or no diffuse texture path; the untextured-meshes toggle shows them
+	std::set<std::string> undrawnShapes_;	   // not drawn by the game: partitions outside the ARMA's slots, Hidden flag
 	std::vector<std::string> bodyShapeNames;   // shapes loaded as body base layer
 	std::vector<std::string> outfitShapeNames; // shapes loaded as outfit pieces
 	std::vector<std::string> headShapeNames;   // shapes loaded as NPC head layer
@@ -296,10 +298,9 @@ class LeveledListPreviewer : public wxFrame {
 	// The meshes of the loaded hair pieces (wigs among them): the current outfit's and the wig layer's.
 	std::set<std::string> wigShapes_;
 	// The wig layer: a wig the NPC wears besides the outfit on display (LoadNpcWig).
-	std::vector<std::string> npcWigShapeNames_;	   // all of its meshes
-	std::vector<std::string> npcWigDisplayShapes_; // its meshes without the hidden helper shapes
-	std::set<int> npcWigSlots_;					   // biped slots of its ARMO
-	bool npcWigCovered_ = false;				   // a shown outfit shape uses one of these slots
+	std::vector<std::string> npcWigShapeNames_; // its meshes
+	std::set<int> npcWigSlots_;					// biped slots of its ARMO
+	bool npcWigCovered_ = false;				// a shown outfit shape uses one of these slots
 	// The wig the Wigs box chooses for the NPC, remembered per NPC: its default
 	// wig, no wig, or a wig or wig list, which replaces the wigs of the outfit
 	// on display.
@@ -472,6 +473,7 @@ private:
 	// Removes the outfit on display (and the wig layer).
 	void ClearOutfitMeshes();
 	void LoadOutfitMeshes(const lldata::OutfitEntry& outfit);
+	// Returns whether the shape has a diffuse texture path, from its NIF or the overrides; the file may be missing.
 	bool AddNifShapeTextures(nifly::NifFile* nif, const std::string& shapeName, const std::vector<lldata::TextureOverride>* overrides = nullptr, const std::string& meshName = {});
 	bool LoadNifFromPath(const std::string& relativePath, const std::string& prefix = "", int sourceSlot = 0);
 	void LoadBodyMeshes();
@@ -550,10 +552,14 @@ private:
 	// tooltip explaining why. Removes any pre-existing children first.
 	void PopulateVariantSubtree(wxTreeCtrl* tree, wxTreeItemId parent);
 	// Walk every shape registered in shapeUseAnyPath_ and set its visibility
-	// to AND(every gate in the path is currently selected). Honors the
-	// untextured-meshes toggle and the per-shape user override so users can
-	// still hide individual shapes manually.
+	// to AND(every gate in the path is currently selected, the shape is shown
+	// by default).
 	void ApplyUseAnyVisibility();
+	// False for the shapes of worn outfit and wig pieces that stay hidden until
+	// the user ticks them in the mesh overlay: untextured ones while the
+	// untextured-meshes toggle is off, and those the game doesn't draw. Code
+	// that shows a piece's shapes has to ask this.
+	bool IsShapeShownByDefault(const std::string& shapeName) const;
 	// True iff every (groupId, variantIdx) in `path` matches the current
 	// activeIndex of the corresponding group. Groups whose own parent gate is
 	// inactive count as inactive (so a piece is hidden if any ancestor gate is
