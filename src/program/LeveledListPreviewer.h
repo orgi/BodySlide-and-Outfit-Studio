@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <wx/combobox.h>
+#include <wx/eventfilter.h>
 #include <wx/fswatcher.h>
 #include <wx/listctrl.h>
 #include <wx/notebook.h>
@@ -192,6 +193,7 @@ class LeveledListPreviewer : public wxFrame {
 	std::vector<std::string> npcPluginChoices_; // plugin per choice item; empty = all plugins
 	wxCheckBox* npcHumanoidOnlyCheck = nullptr;
 	wxCheckBox* npcFemaleOnlyCheck = nullptr;
+	uint8_t pendingSearches_ = 0; // SearchedList bits: lists whose search text changed (SearchSoon)
 	std::vector<size_t> filteredNpcIndices; // indices into data.GetNPCs()
 
 	// Data
@@ -283,6 +285,19 @@ class LeveledListPreviewer : public wxFrame {
 	wxTimer actorTimer_;
 	bool actorMotion_ = false;
 	std::chrono::steady_clock::time_point actorFrameTime_; // start of the last frame
+	// Sees the key events of the window's controls before they do, so that the
+	// shortcut keys work wherever the focus is (ShortcutKey).
+	class KeyFilter : public wxEventFilter {
+	public:
+		explicit KeyFilter(LeveledListPreviewer& previewer);
+		~KeyFilter() override;
+		int FilterEvent(wxEvent& event) override;
+
+	private:
+		LeveledListPreviewer& previewer_;
+	};
+	KeyFilter keyFilter_{*this};
+	int heldDisplayKey_ = 0;							   // display key that switches when it is released (ShortcutKey)
 	uint8_t movementKeys_ = 0;							   // held movement keys (MovementKey)
 	uint8_t ground_ = 0;								   // what the keys make the actor do on the ground
 	bool jumping_ = false;
@@ -461,8 +476,14 @@ public:
 	void OnActorTimer(wxTimerEvent& event);
 	void OnActorIdle(wxIdleEvent& event);
 
-	// Movement keys pressed or released in the 3D view (W, A, S, D, Ctrl to
-	// sneak, Space to jump). Returns false for other keys.
+	// Handles the movement and display keys, wherever the focus is: text
+	// fields keep what is typed into them. Returns false for other keys.
+	bool ShortcutKey(const wxKeyEvent& event);
+	// Display keys: T, U, B, F, H, C.
+	static bool IsDisplayKey(int keyCode);
+	void SwitchDisplay(int keyCode);
+	// Movement keys pressed or released (W, A, S, D, Ctrl to sneak, Space to
+	// jump). Returns false for other keys.
 	bool MovementKey(int keyCode, bool down);
 	void ReleaseMovementKeys();
 
@@ -487,6 +508,11 @@ private:
 	std::string DataPath() const;
 	void RefreshOutfitList();
 	void RefreshNpcList();
+	enum SearchedList : uint8_t { PlanList = 1, NpcList = 2, OutfitList = 4, WigList = 8 };
+	// Lists a search's matches as soon as no more input is waiting, so that
+	// letters typed quickly after each other build the list once.
+	void SearchSoon(SearchedList list);
+	void ApplySearches();
 	// Applies an NPC's head + body skin, takes its remembered wig into the
 	// Wigs box and, with `showOutfit`, shows the outfit selection on it
 	// (ShowOutfitSelection). Shared between OnNpcSelected and OnHeadEntered.
@@ -684,9 +710,6 @@ public:
 	LLPreviewCanvas(LeveledListPreviewer* pw, wxWindow* parent, const wxGLAttributes& attribs);
 
 	void OnPaint(wxPaintEvent& event);
-	void OnKeyDown(wxKeyEvent& event);
-	void OnKeyUp(wxKeyEvent& event);
-	void OnKillFocus(wxFocusEvent& event);
 	void OnMotion(wxMouseEvent& event);
 	void OnMouseWheel(wxMouseEvent& event);
 	void OnResized(wxSizeEvent& event);

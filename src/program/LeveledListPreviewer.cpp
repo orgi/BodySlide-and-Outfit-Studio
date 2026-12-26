@@ -25,6 +25,7 @@
 #include <wx/filename.h>
 #include <wx/listctrl.h>
 #include <wx/treectrl.h>
+#include <wx/wupdlock.h>
 
 using namespace nifly;
 
@@ -111,6 +112,15 @@ public:
 	lldata::FormId listFormId = 0;
 };
 
+// Whether typing goes into the window: a text field that can be edited.
+static bool IsTextField(const wxWindow* window) {
+	if (auto* text = dynamic_cast<const wxTextCtrl*>(window))
+		return text->IsEditable();
+	if (auto* combo = dynamic_cast<const wxComboBox*>(window))
+		return !combo->HasFlag(wxCB_READONLY);
+	return dynamic_cast<const wxSearchCtrl*>(window) || dynamic_cast<const wxSpinCtrl*>(window);
+}
+
 // The Outfits boxes' first node: the selected NPC's own outfit.
 static void AppendDefaultOutfitNode(wxTreeCtrl* tree, wxTreeItemId root) {
 	auto* d = new LLTreeItemData();
@@ -195,10 +205,30 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	// A focused drop-down list would open on these keys before the menu sees them.
 	Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& event) {
 		const int key = event.GetKeyCode();
-		if (planShown_ && event.GetModifiers() == wxMOD_ALT && (key == WXK_DOWN || key == WXK_UP))
+		const bool inTextField = IsTextField(wxWindow::FindFocus());
+		if (planShown_ && event.GetModifiers() == wxMOD_ALT && (key == WXK_DOWN || key == WXK_UP)) {
 			StepPlanOutfit(key == WXK_DOWN);
-		else
-			event.Skip();
+			if (inTextField)
+				canvas->SetFocus();
+			return;
+		}
+		// These keys end the typing; then the shortcut keys work again.
+		if (inTextField && (key == WXK_RETURN || key == WXK_NUMPAD_ENTER || key == WXK_ESCAPE))
+			CallAfter([this]() {
+				if (canvas)
+					canvas->SetFocus();
+			});
+		event.Skip();
+	});
+	// Key releases aren't seen while another window or a menu has the keyboard.
+	Bind(wxEVT_ACTIVATE, [this](wxActivateEvent& event) {
+		if (!event.GetActive())
+			ReleaseMovementKeys();
+		event.Skip();
+	});
+	Bind(wxEVT_MENU_OPEN, [this](wxMenuEvent& event) {
+		ReleaseMovementKeys();
+		event.Skip();
 	});
 	menuBar->Append(viewMenu, _("&View"));
 
@@ -399,8 +429,8 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 	planHeader->Add(boxTitle(planPanel_, _("Placement Plan")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
 	planSearch_ = new wxSearchCtrl(planPanel_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
 	planSearch_->SetDescriptiveText(_("Search plugins and outfits..."));
-	planSearch_->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, [this](wxCommandEvent&) { RefreshPlanTree(); });
-	planSearch_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { RefreshPlanTree(); });
+	planSearch_->Bind(wxEVT_SEARCHCTRL_SEARCH_BTN, [this](wxCommandEvent&) { SearchSoon(PlanList); });
+	planSearch_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { SearchSoon(PlanList); });
 	planHeader->Add(planSearch_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
 	planVanillaCheck_ = new wxCheckBox(planPanel_, wxID_ANY, _("Vanilla"));
 	planVanillaCheck_->SetToolTip(_("Show what the selected outfit takes the place of: the vanilla items of its Enchantment Sublist positions, else the vanilla entries of its leveled lists at its level"));
@@ -553,6 +583,8 @@ LeveledListPreviewer::LeveledListPreviewer(wxEvtHandler* handler)
 		highWeightCheck->SetValue(useHighWeight);
 
 	Show();
+	// Else the Head field has the focus, and the shortcut keys type into it.
+	canvas->SetFocus();
 }
 
 LeveledListPreviewer::~LeveledListPreviewer() {}
@@ -855,7 +887,28 @@ void LeveledListPreviewer::OnFileChanged(wxFileSystemWatcherEvent& event) {
 // ---------------------------------------------------------------------------
 
 void LeveledListPreviewer::OnSearchChanged(wxCommandEvent& WXUNUSED(event)) {
-	RefreshOutfitList();
+	SearchSoon(OutfitList);
+}
+
+void LeveledListPreviewer::SearchSoon(SearchedList list) {
+	pendingSearches_ |= list;
+	wxWakeUpIdle();
+}
+
+void LeveledListPreviewer::ApplySearches() {
+	// Loading handles pending events; the lists wait for its end.
+	if (!pendingSearches_ || isLoadingESP_ || showingOutfit_)
+		return;
+	const uint8_t searches = pendingSearches_;
+	pendingSearches_ = 0;
+	if (searches & PlanList)
+		RefreshPlanTree();
+	if (searches & NpcList)
+		RefreshNpcList();
+	if (searches & OutfitList)
+		RefreshOutfitList();
+	if (searches & WigList)
+		RefreshWigList();
 }
 
 void LeveledListPreviewer::OnLevelChanged(wxSpinEvent& WXUNUSED(event)) {
@@ -1186,6 +1239,8 @@ void LeveledListPreviewer::ShowPlanInOutfitsBox(bool show) {
 }
 
 void LeveledListPreviewer::RefreshPlanTree() {
+	// Unless it is frozen, the tree lays all its items out again for each plugin expanded below.
+	wxWindowUpdateLocker locker(planTree_);
 	{
 		// Some ports select while deleting; the old nodes may name another plan.
 		wxEventBlocker blocker(planTree_, wxEVT_TREE_SEL_CHANGED);
@@ -1349,6 +1404,7 @@ void LeveledListPreviewer::ReorderPlanTree() {
 void LeveledListPreviewer::StepPlanOutfit(bool forward) {
 	if (!planShown_ || showingOutfit_ || isLoadingESP_)
 		return;
+	ApplySearches();
 	const wxTreeItemId selected = OutfitNodeOf(planTree_, planTree_->GetSelection());
 
 	// The listed Outfits, and how many of them are above the selection
@@ -1492,13 +1548,17 @@ void LeveledListPreviewer::RefreshNpcList() {
 	}
 
 	if (selectedNode.IsOk()) {
+		// A search or filter only marks the NPC again, it is on display already.
+		std::optional<wxEventBlocker> blocker;
+		if (!restoringSelection_)
+			blocker.emplace(npcList, wxEVT_TREE_SEL_CHANGED);
 		npcList->SelectItem(selectedNode);
 		npcList->EnsureVisible(selectedNode);
 	}
 }
 
 void LeveledListPreviewer::OnNpcSearchChanged(wxCommandEvent& WXUNUSED(event)) {
-	RefreshNpcList();
+	SearchSoon(NpcList);
 }
 
 void LeveledListPreviewer::OnNpcSelected(wxTreeEvent& event) {
@@ -3944,7 +4004,7 @@ void LeveledListPreviewer::SelectWigListEntry() {
 }
 
 void LeveledListPreviewer::OnWigSearchChanged(wxCommandEvent& WXUNUSED(event)) {
-	RefreshWigList();
+	SearchSoon(WigList);
 }
 
 void LeveledListPreviewer::LoadRememberedNpcWig() {
@@ -4151,6 +4211,8 @@ void LeveledListPreviewer::ShowOutfitSelection() {
 }
 
 void LeveledListPreviewer::OnSaveOutfit(wxCommandEvent& WXUNUSED(event)) {
+	// "For all listed NPCs" means those the search lists.
+	ApplySearches();
 	if (selectedOutfit_ && selectedOutfit_ == planEntry_.get()) {
 		wxMessageBox(_("The Placement Plan's outfits aren't records of the load order, so they can't become an NPC's default outfit. Close the plan (File menu) to choose the outfit in the outfit browser."), _("Save as Default Outfit"), wxICON_INFORMATION, this);
 		return;
@@ -5989,6 +6051,84 @@ void LeveledListPreviewer::PlayClip(const std::string& name) {
 	RefreshClipChoice();
 }
 
+LeveledListPreviewer::KeyFilter::KeyFilter(LeveledListPreviewer& previewer)
+	: previewer_(previewer) {
+	wxEvtHandler::AddFilter(this);
+}
+
+LeveledListPreviewer::KeyFilter::~KeyFilter() {
+	wxEvtHandler::RemoveFilter(this);
+}
+
+int LeveledListPreviewer::KeyFilter::FilterEvent(wxEvent& event) {
+	const wxEventType type = event.GetEventType();
+	if (type != wxEVT_CHAR_HOOK && type != wxEVT_KEY_DOWN && type != wxEVT_KEY_UP)
+		return Event_Skip;
+	// Dialogs and the program's other windows keep their keys.
+	auto* window = dynamic_cast<wxWindow*>(event.GetEventObject());
+	if (!window || wxGetTopLevelParent(window) != &previewer_)
+		return Event_Skip;
+	return previewer_.ShortcutKey(static_cast<wxKeyEvent&>(event)) ? Event_Processed : Event_Skip;
+}
+
+bool LeveledListPreviewer::ShortcutKey(const wxKeyEvent& event) {
+	const int key = event.GetKeyCode();
+	// A release belongs to its key press, wherever the focus went since.
+	if (event.GetEventType() == wxEVT_KEY_UP) {
+		if (movementKeys_ & MovementKeyBitOf(key))
+			return MovementKey(key, false);
+		if (!key || key != heldDisplayKey_)
+			return false;
+		heldDisplayKey_ = 0;
+		SwitchDisplay(key);
+		return true;
+	}
+
+	// A drop-down list handles some keys before their wxEVT_KEY_DOWN, so
+	// wxEVT_CHAR_HOOK counts as a key press too.
+	if (event.AltDown() || IsTextField(wxWindow::FindFocus()))
+		return false;
+	if (MovementKey(key, true))
+		return true;
+	if (event.GetModifiers() != wxMOD_NONE || !IsDisplayKey(key))
+		return false;
+	heldDisplayKey_ = key;
+	return true;
+}
+
+bool LeveledListPreviewer::IsDisplayKey(int keyCode) {
+	switch (keyCode) {
+		case 'T':
+		case 'U':
+		case 'B':
+		case 'F':
+		case 'H':
+		case 'C': return true;
+		default: return false;
+	}
+}
+
+void LeveledListPreviewer::SwitchDisplay(int keyCode) {
+	int menuId = 0;
+	switch (keyCode) {
+		case 'T': ToggleTextures(); return;
+		case 'U': menuId = ID_ToggleUntextured; break;
+		case 'B': menuId = ID_ToggleBody; break;
+		case 'F': menuId = ID_ToggleWireframe; break;
+		case 'H': menuId = ID_ToggleShadows; break;
+		case 'C': menuId = ID_ToggleContactShadows; break;
+		default: return;
+	}
+	wxMenuBar* menuBar = GetMenuBar();
+	if (!menuBar || !menuBar->IsEnabled(menuId))
+		return;
+	const bool newState = !menuBar->IsChecked(menuId);
+	menuBar->Check(menuId, newState);
+	wxCommandEvent event(wxEVT_MENU, menuId);
+	event.SetInt(newState ? 1 : 0);
+	GetEventHandler()->ProcessEvent(event);
+}
+
 bool LeveledListPreviewer::MovementKey(int keyCode, bool down) {
 	const uint8_t key = MovementKeyBitOf(keyCode);
 	if (!key)
@@ -6014,6 +6154,7 @@ bool LeveledListPreviewer::MovementKey(int keyCode, bool down) {
 }
 
 void LeveledListPreviewer::ReleaseMovementKeys() {
+	heldDisplayKey_ = 0;
 	if (!movementKeys_)
 		return;
 	movementKeys_ = 0;
@@ -6126,6 +6267,7 @@ void LeveledListPreviewer::OnToggleAnim(wxCommandEvent& event) {
 
 void LeveledListPreviewer::OnActorIdle(wxIdleEvent& event) {
 	event.Skip();
+	ApplySearches();
 	if (!actorMotion_ || actorTimer_.IsRunning())
 		return;
 
@@ -6198,9 +6340,6 @@ void LeveledListPreviewer::ActorFrame() {
 // ---------------------------------------------------------------------------
 
 wxBEGIN_EVENT_TABLE(LLPreviewCanvas, wxGLCanvas)
-	EVT_KEY_DOWN(LLPreviewCanvas::OnKeyDown)
-	EVT_KEY_UP(LLPreviewCanvas::OnKeyUp)
-	EVT_KILL_FOCUS(LLPreviewCanvas::OnKillFocus)
 	EVT_MOTION(LLPreviewCanvas::OnMotion)
 	EVT_MOUSEWHEEL(LLPreviewCanvas::OnMouseWheel)
 	EVT_PAINT(LLPreviewCanvas::OnPaint)
@@ -6219,52 +6358,11 @@ void LLPreviewCanvas::OnPaint(wxPaintEvent& WXUNUSED(event)) {
 	previewer->Render();
 }
 
-void LLPreviewCanvas::OnKeyDown(wxKeyEvent& event) {
-	if (!previewer->MovementKey(event.GetKeyCode(), true))
-		event.Skip();
-}
-
-void LLPreviewCanvas::OnKeyUp(wxKeyEvent& event) {
-	if (previewer->MovementKey(event.GetKeyCode(), false))
-		return;
-
-	switch (event.GetKeyCode()) {
-		case 'T': previewer->ToggleTextures(); break;
-		case 'U':
-		case 'B':
-		case 'F':
-		case 'H':
-		case 'C': {
-			int menuId = LeveledListPreviewer::ID_ToggleWireframe;
-			if (event.GetKeyCode() == 'U')
-				menuId = LeveledListPreviewer::ID_ToggleUntextured;
-			else if (event.GetKeyCode() == 'B')
-				menuId = LeveledListPreviewer::ID_ToggleBody;
-			else if (event.GetKeyCode() == 'H')
-				menuId = LeveledListPreviewer::ID_ToggleShadows;
-			else if (event.GetKeyCode() == 'C')
-				menuId = LeveledListPreviewer::ID_ToggleContactShadows;
-			wxMenuBar* mb = previewer->GetMenuBar();
-			if (mb) {
-				bool newState = !mb->IsChecked(menuId);
-				mb->Check(menuId, newState);
-				wxCommandEvent evt(wxEVT_MENU, menuId);
-				evt.SetInt(newState ? 1 : 0);
-				previewer->GetEventHandler()->ProcessEvent(evt);
-			}
-			break;
-		}
-	}
-}
-
-void LLPreviewCanvas::OnKillFocus(wxFocusEvent& event) {
-	// Key releases after the focus left aren't seen.
-	previewer->ReleaseMovementKeys();
-	event.Skip();
-}
-
 void LLPreviewCanvas::OnMotion(wxMouseEvent& event) {
-	if (previewer->IsActive())
+	// Ends typing in a text field. A list keeps the focus for its arrow keys;
+	// the shortcut keys work with any focus.
+	const wxWindow* focused = FindFocus();
+	if (previewer->IsActive() && (!focused || IsTextField(focused)))
 		SetFocus();
 
 	auto delta = event.GetPosition() - lastMousePosition;
